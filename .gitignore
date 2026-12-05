@@ -1,0 +1,7 @@
+venv/
+.env
+google-creds.json
+__pycache__/
+*.pyc
+speech.mp3
+.DS_Store
