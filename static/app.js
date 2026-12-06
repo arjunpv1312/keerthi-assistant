@@ -3,11 +3,13 @@ const textInput = document.getElementById("textInput");
 const sendBtn = document.getElementById("sendBtn");
 const micBtn = document.getElementById("micBtn");
 const langBtn = document.getElementById("langBtn");
+const statusEl = document.getElementById("status");
+const newChatBtn = document.getElementById("newChatBtn");
 
 const LANGS = ["en-IN", "ml-IN", "ta-IN", "hi-IN"];
 let langIndex = 0;
 
-const sessionId = `session-${Date.now()}`;
+let sessionId = `session-${Date.now()}`;
 
 function addMessage(text, who) {
   const div = document.createElement("div");
@@ -22,6 +24,14 @@ async function sendMessage(text) {
 
   addMessage(text, "user");
   textInput.value = "";
+  textInput.disabled = true;
+  sendBtn.disabled = true;
+
+  const typingBubble = document.createElement("div");
+  typingBubble.className = "msg msg-assistant";
+  typingBubble.textContent = "Keerthi is typing…";
+  chatEl.appendChild(typingBubble);
+  chatEl.scrollTop = chatEl.scrollHeight;
 
   try {
     const res = await fetch("/api/chat", {
@@ -42,6 +52,11 @@ async function sendMessage(text) {
     }
   } catch (err) {
     addMessage("Oops, something went wrong. Try again?", "assistant");
+  } finally {
+    typingBubble.remove();
+    textInput.disabled = false;
+    sendBtn.disabled = false;
+    textInput.focus();
   }
 }
 
@@ -74,10 +89,15 @@ if (SpeechRecognition) {
       .map((result) => result[0].transcript)
       .join("")
       .trim();
-    if (transcript) sendMessage(transcript);
+    if (transcript) {
+      statusEl.textContent = "";
+      sendMessage(transcript);
+    } else {
+      statusEl.textContent = "Didn't catch that, try again";
+    }
   };
   recognition.onerror = () => {
-    addMessage("Voice input failed. Try again?", "assistant");
+    statusEl.textContent = "Didn't catch that, try again";
   };
   recognition.onend = () => {
     isListening = false;
@@ -90,12 +110,13 @@ if (SpeechRecognition) {
     recognition.lang = LANGS[langIndex];
     isListening = true;
     micBtn.classList.add("listening");
+    statusEl.textContent = "Listening…";
     try {
       recognition.start();
     } catch (err) {
       isListening = false;
       micBtn.classList.remove("listening");
-      addMessage("Voice input couldn't start. Try again?", "assistant");
+      statusEl.textContent = "Didn't catch that, try again";
     }
   });
 } else {
@@ -113,4 +134,14 @@ langBtn.addEventListener("click", () => {
   langIndex = (langIndex + 1) % LANGS.length;
   const labels = ["EN", "ML", "TA", "HI"];
   langBtn.textContent = labels[langIndex];
+});
+
+newChatBtn.addEventListener("click", () => {
+  sessionId = `session-${Date.now()}`;
+  while (chatEl.children.length > 1) {
+    chatEl.removeChild(chatEl.lastElementChild);
+  }
+  textInput.value = "";
+  statusEl.textContent = "";
+  textInput.focus();
 });

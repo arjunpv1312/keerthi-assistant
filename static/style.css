@@ -55,6 +55,26 @@ body {
   letter-spacing: 0.5px;
 }
 
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.new-chat-btn {
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  padding: 4px 10px;
+  background: var(--panel);
+  color: var(--text-dim);
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.new-chat-btn:hover {
+  border-color: var(--accent);
+}
+
 .lang-btn {
   font-size: 12px;
   color: var(--text-dim);
@@ -114,6 +134,14 @@ body {
   gap: 8px;
   padding: 16px;
   border-top: 1px solid var(--border);
+}
+
+.status {
+  min-height: 18px;
+  padding: 4px 16px 0;
+  color: var(--text-dim);
+  font-size: 12px;
+  text-align: center;
 }
 
 .composer input {
