@@ -1,5 +1,4 @@
 import os
-import traceback
 
 import anthropic
 from dotenv import load_dotenv
@@ -86,7 +85,7 @@ def chat():
         )
     except Exception as e:
         history.pop()
-        traceback.print_exc()
+        app.logger.exception("Claude API call failed")
         return jsonify(
             {
                 "reply": "Oops, my brain glitched. Try again?",
