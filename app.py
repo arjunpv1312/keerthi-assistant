@@ -11,7 +11,11 @@ ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY")
 if not ANTHROPIC_API_KEY:
     raise RuntimeError("ANTHROPIC_API_KEY missing in .env")
 
-client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+client = anthropic.Anthropic(
+    api_key=ANTHROPIC_API_KEY,
+    timeout=20.0,
+    max_retries=2,
+)
 
 MODEL = "claude-haiku-5-5"
 MAX_TOKENS = 300
