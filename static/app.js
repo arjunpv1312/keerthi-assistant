@@ -6,7 +6,13 @@ const langBtn = document.getElementById("langBtn");
 const statusEl = document.getElementById("status");
 const newChatBtn = document.getElementById("newChatBtn");
 
-const LANGS = ["en-IN", "ml-IN", "ta-IN", "hi-IN"];
+const LANG_OPTIONS = [
+  { code: "en-IN", label: "EN" },
+  { code: "ml-IN", label: "ML" },
+  { code: "ta-IN", label: "TA" },
+  { code: "hi-IN", label: "HI" },
+];
+const SPEECH_ERROR_MSG = "Didn't catch that, try again";
 const REQUEST_TIMEOUT_MS = 25000;
 const SpeechRecognition =
   window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -136,7 +142,7 @@ function speak(text) {
 
   stopSpeaking();
   const utter = new SpeechSynthesisUtterance(textWithoutEmoji);
-  utter.lang = LANGS[langIndex];
+  utter.lang = LANG_OPTIONS[langIndex].code;
   utter.pitch = 1.3;
   utter.rate = 0.95;
   window.speechSynthesis.speak(utter);
@@ -157,11 +163,11 @@ if (SpeechRecognition) {
       statusEl.textContent = "";
       sendMessage(transcript);
     } else {
-      statusEl.textContent = "Didn't catch that, try again";
+      statusEl.textContent = SPEECH_ERROR_MSG;
     }
   };
   recognition.onerror = () => {
-    statusEl.textContent = "Didn't catch that, try again";
+    statusEl.textContent = SPEECH_ERROR_MSG;
   };
   recognition.onend = () => {
     isListening = false;
@@ -171,7 +177,7 @@ if (SpeechRecognition) {
   micBtn.addEventListener("click", () => {
     if (isListening) return;
 
-    recognition.lang = LANGS[langIndex];
+    recognition.lang = LANG_OPTIONS[langIndex].code;
     isListening = true;
     micBtn.classList.add("listening");
     statusEl.textContent = "Listening…";
@@ -180,7 +186,7 @@ if (SpeechRecognition) {
     } catch (err) {
       isListening = false;
       micBtn.classList.remove("listening");
-      statusEl.textContent = "Didn't catch that, try again";
+      statusEl.textContent = SPEECH_ERROR_MSG;
     }
   });
 } else {
@@ -197,10 +203,10 @@ textInput.addEventListener("keydown", (e) => {
   }
 });
 
+langBtn.textContent = LANG_OPTIONS[langIndex].label;
 langBtn.addEventListener("click", () => {
-  langIndex = (langIndex + 1) % LANGS.length;
-  const labels = ["EN", "ML", "TA", "HI"];
-  langBtn.textContent = labels[langIndex];
+  langIndex = (langIndex + 1) % LANG_OPTIONS.length;
+  langBtn.textContent = LANG_OPTIONS[langIndex].label;
 });
 
 newChatBtn.addEventListener("click", () => {
