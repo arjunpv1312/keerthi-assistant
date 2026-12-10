@@ -2,9 +2,23 @@ from concurrent.futures import ThreadPoolExecutor
 import os
 from types import SimpleNamespace
 
+import pytest
+
 os.environ.setdefault("ANTHROPIC_API_KEY", "test-only-not-a-real-key")
 
 import app as app_module
+
+
+@pytest.fixture(autouse=True)
+def reset_in_memory_state():
+    """Keep tests isolated by resetting session and rate-limit stores."""
+    app_module.histories.clear()
+    app_module.session_last_access.clear()
+    app_module.rate_limit_buckets.clear()
+    yield
+    app_module.histories.clear()
+    app_module.session_last_access.clear()
+    app_module.rate_limit_buckets.clear()
 
 
 def fake_response():
@@ -93,7 +107,9 @@ def test_failed_api_call_returns_500_and_clears_history(monkeypatch):
     )
 
     assert response.status_code == 500
-    assert response.get_json()["error"] == "RuntimeError"
+    body = response.get_json()
+    assert body["error"] == "upstream_error"
+    assert "RuntimeError" not in str(body)
     assert app_module.histories["failure-test"] == []
 
 
@@ -241,3 +257,50 @@ def test_concurrent_requests_preserve_valid_turns(monkeypatch):
     for idx, entry in enumerate(history):
         expected_role = "user" if idx % 2 == 0 else "assistant"
         assert entry["role"] == expected_role
+
+
+def test_rate_limit_enforced_with_retry_after_and_window_reset(monkeypatch):
+    monkeypatch.setattr(
+        app_module.client.messages,
+        "create",
+        lambda **kwargs: fake_response(),
+    )
+    monkeypatch.setattr(app_module, "RATE_LIMIT_MAX_REQUESTS", 3)
+    monkeypatch.setattr(app_module, "RATE_LIMIT_WINDOW_SECONDS", 60)
+    now = [200.0]
+    monkeypatch.setattr(app_module.time, "monotonic", lambda: now[0])
+
+    client = app_module.app.test_client()
+    for i in range(3):
+        res = client.post(
+            "/api/chat",
+            json={"message": f"hi-{i}", "session_id": "rl-test"},
+            environ_base={"REMOTE_ADDR": "10.0.0.1"},
+        )
+        assert res.status_code == 200
+
+    blocked = client.post(
+        "/api/chat",
+        json={"message": "blocked", "session_id": "rl-test"},
+        environ_base={"REMOTE_ADDR": "10.0.0.1"},
+    )
+    assert blocked.status_code == 429
+    assert blocked.get_json()["error"] == "rate limit exceeded"
+    assert int(blocked.headers.get("Retry-After", "0")) >= 1
+
+    # Different client IP is not blocked
+    other_ip = client.post(
+        "/api/chat",
+        json={"message": "other", "session_id": "rl-other"},
+        environ_base={"REMOTE_ADDR": "10.0.0.2"},
+    )
+    assert other_ip.status_code == 200
+
+    # Advancing past the window allows requests again
+    now[0] = 261.0
+    after_window = client.post(
+        "/api/chat",
+        json={"message": "ok-again", "session_id": "rl-test"},
+        environ_base={"REMOTE_ADDR": "10.0.0.1"},
+    )
+    assert after_window.status_code == 200

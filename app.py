@@ -1,4 +1,5 @@
-from collections import OrderedDict
+from collections import OrderedDict, deque
+import math
 import os
 import re
 import threading
@@ -28,6 +29,9 @@ MAX_REQUEST_BYTES = 32 * 1024
 MAX_SESSIONS = 500
 SESSION_TTL_SECONDS = 3600
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+RATE_LIMIT_WINDOW_SECONDS = 60
+RATE_LIMIT_MAX_REQUESTS = 30
+MAX_RATE_LIMIT_KEYS = 2000
 SYSTEM_PROMPT = (
     "You are Keerthi, a friendly, playful AI assistant girl who talks like a best "
     "friend: casual, warm, a little naughty, expressive. Keep replies to 1-2 short "
@@ -40,6 +44,33 @@ app.config["MAX_CONTENT_LENGTH"] = MAX_REQUEST_BYTES
 histories = OrderedDict()
 session_last_access = {}
 histories_lock = threading.Lock()
+rate_limit_buckets = OrderedDict()
+rate_limit_lock = threading.Lock()
+
+
+def _check_rate_limit(client_key: str) -> tuple[bool, int]:
+    """Enforce a sliding-window request limit per client key. Returns (allowed, retry_after_seconds)."""
+    now = time.monotonic()
+    cutoff = now - RATE_LIMIT_WINDOW_SECONDS
+    with rate_limit_lock:
+        timestamps = rate_limit_buckets.get(client_key)
+        if timestamps is None:
+            while len(rate_limit_buckets) >= MAX_RATE_LIMIT_KEYS:
+                rate_limit_buckets.popitem(last=False)
+            timestamps = deque()
+            rate_limit_buckets[client_key] = timestamps
+        else:
+            rate_limit_buckets.move_to_end(client_key)
+
+        while timestamps and timestamps[0] <= cutoff:
+            timestamps.popleft()
+
+        if len(timestamps) >= RATE_LIMIT_MAX_REQUESTS:
+            retry_after = max(1, math.ceil(RATE_LIMIT_WINDOW_SECONDS - (now - timestamps[0])))
+            return False, retry_after
+
+        timestamps.append(now)
+        return True, 0
 
 
 def _evict_expired_sessions(now: float) -> None:
@@ -139,6 +170,19 @@ def health():
 
 @app.route("/api/chat", methods=["POST"])
 def chat():
+    client_key = request.remote_addr or "unknown"
+    allowed, retry_after = _check_rate_limit(client_key)
+    if not allowed:
+        response = jsonify(
+            {
+                "error": "rate limit exceeded",
+                "reply": "Whoa, slow down a bit! Try again in a moment.",
+            }
+        )
+        response.status_code = 429
+        response.headers["Retry-After"] = str(retry_after)
+        return response
+
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"error": "invalid request"}), 400
@@ -177,12 +221,12 @@ def chat():
             ).strip()
             or "Hmm, not sure what to say."
         )
-    except Exception as e:
+    except Exception:
         app.logger.exception("Claude API call failed")
         return jsonify(
             {
                 "reply": "Oops, my brain glitched. Try again?",
-                "error": type(e).__name__,
+                "error": "upstream_error",
             }
         ), 500
 
