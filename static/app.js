@@ -7,7 +7,13 @@ const statusEl = document.getElementById("status");
 const newChatBtn = document.getElementById("newChatBtn");
 
 const LANGS = ["en-IN", "ml-IN", "ta-IN", "hi-IN"];
+const REQUEST_TIMEOUT_MS = 25000;
+const SpeechRecognition =
+  window.SpeechRecognition || window.webkitSpeechRecognition;
+const speechSupported = Boolean(SpeechRecognition);
 let langIndex = 0;
+let isSending = false;
+let activeController = null;
 
 function createSessionId() {
   if (window.crypto && typeof window.crypto.randomUUID === "function") {
@@ -31,13 +37,34 @@ function addMessage(text, who) {
   chatEl.scrollTop = chatEl.scrollHeight;
 }
 
-async function sendMessage(text) {
-  if (!text.trim()) return;
+function stopSpeaking() {
+  if ("speechSynthesis" in window) {
+    window.speechSynthesis.cancel();
+  }
+}
 
-  addMessage(text, "user");
+async function parseJsonSafe(res) {
+  try {
+    return await res.json();
+  } catch (_err) {
+    return null;
+  }
+}
+
+function setComposerDisabled(disabled) {
+  textInput.disabled = disabled;
+  sendBtn.disabled = disabled;
+  micBtn.disabled = disabled || !speechSupported;
+}
+
+async function sendMessage(text) {
+  const trimmed = text.trim();
+  if (!trimmed || isSending) return;
+
+  isSending = true;
+  addMessage(trimmed, "user");
   textInput.value = "";
-  textInput.disabled = true;
-  sendBtn.disabled = true;
+  setComposerDisabled(true);
 
   const typingBubble = document.createElement("div");
   typingBubble.className = "msg msg-assistant";
@@ -45,29 +72,56 @@ async function sendMessage(text) {
   chatEl.appendChild(typingBubble);
   chatEl.scrollTop = chatEl.scrollHeight;
 
+  const controller = new AbortController();
+  activeController = controller;
+  const timeoutId = window.setTimeout(
+    () => controller.abort("timeout"),
+    REQUEST_TIMEOUT_MS,
+  );
+
   try {
     const res = await fetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message: text, session_id: sessionId }),
+      body: JSON.stringify({ message: trimmed, session_id: sessionId }),
+      signal: controller.signal,
     });
-    const data = await res.json();
+    const data = await parseJsonSafe(res);
 
     if (!res.ok) {
-      addMessage(data.reply || "Something went wrong.", "assistant");
+      const errMsg =
+        (data && (data.reply || data.error)) ||
+        `Request failed (${res.status}).`;
+      addMessage(errMsg, "assistant");
       return;
     }
 
-    if (data.reply) {
+    if (data && data.reply) {
       addMessage(data.reply, "assistant");
       speak(data.reply);
+    } else {
+      addMessage("Oops, received an empty response. Try again?", "assistant");
     }
   } catch (err) {
+    if (controller.signal.aborted && controller.signal.reason === "reset") {
+      return;
+    }
+    if (
+      (controller.signal.aborted && controller.signal.reason === "timeout") ||
+      (err && err.name === "AbortError")
+    ) {
+      addMessage("Request timed out. Try again?", "assistant");
+      return;
+    }
     addMessage("Oops, something went wrong. Try again?", "assistant");
   } finally {
+    window.clearTimeout(timeoutId);
+    if (activeController === controller) {
+      activeController = null;
+    }
     typingBubble.remove();
-    textInput.disabled = false;
-    sendBtn.disabled = false;
+    isSending = false;
+    setComposerDisabled(false);
     textInput.focus();
   }
 }
@@ -80,15 +134,13 @@ function speak(text) {
     .trim();
   if (!textWithoutEmoji) return;
 
+  stopSpeaking();
   const utter = new SpeechSynthesisUtterance(textWithoutEmoji);
   utter.lang = LANGS[langIndex];
   utter.pitch = 1.3;
   utter.rate = 0.95;
   window.speechSynthesis.speak(utter);
 }
-
-const SpeechRecognition =
-  window.SpeechRecognition || window.webkitSpeechRecognition;
 
 if (SpeechRecognition) {
   const recognition = new SpeechRecognition();
@@ -139,7 +191,10 @@ if (SpeechRecognition) {
 sendBtn.addEventListener("click", () => sendMessage(textInput.value));
 
 textInput.addEventListener("keydown", (e) => {
-  if (e.key === "Enter") sendMessage(textInput.value);
+  if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
+    e.preventDefault();
+    sendMessage(textInput.value);
+  }
 });
 
 langBtn.addEventListener("click", () => {
@@ -149,6 +204,11 @@ langBtn.addEventListener("click", () => {
 });
 
 newChatBtn.addEventListener("click", () => {
+  if (activeController) {
+    activeController.abort("reset");
+    activeController = null;
+  }
+  stopSpeaking();
   sessionId = createSessionId();
   while (chatEl.children.length > 1) {
     chatEl.removeChild(chatEl.lastElementChild);
