@@ -94,3 +94,52 @@ def test_failed_api_call_returns_500_and_clears_history(monkeypatch):
     assert response.status_code == 500
     assert response.get_json()["error"] == "RuntimeError"
     assert app_module.histories["failure-test"] == []
+
+
+def test_security_headers_present_on_index_and_api():
+    client = app_module.app.test_client()
+
+    index_res = client.get("/")
+    assert index_res.status_code == 200
+    assert index_res.headers.get("X-Content-Type-Options") == "nosniff"
+    assert index_res.headers.get("X-Frame-Options") == "DENY"
+    assert index_res.headers.get("Referrer-Policy") == "no-referrer"
+    assert "default-src 'self'" in index_res.headers.get("Content-Security-Policy", "")
+    assert index_res.headers.get("Cache-Control") != "no-store"
+
+    api_res = client.get("/api/health")
+    assert api_res.status_code == 200
+    assert api_res.headers.get("X-Content-Type-Options") == "nosniff"
+    assert api_res.headers.get("X-Frame-Options") == "DENY"
+    assert api_res.headers.get("Cache-Control") == "no-store"
+
+
+def test_oversized_payload_returns_413():
+    client = app_module.app.test_client()
+    oversized_body = '{"message": "' + ("x" * (app_module.MAX_REQUEST_BYTES + 100)) + '"}'
+    response = client.post(
+        "/api/chat",
+        data=oversized_body,
+        content_type="application/json",
+    )
+
+    assert response.status_code == 413
+    assert response.get_json() == {"error": "request too large"}
+
+
+def test_env_helpers_default_safely(monkeypatch):
+    monkeypatch.delenv("FLASK_DEBUG", raising=False)
+    monkeypatch.delenv("PORT", raising=False)
+    assert app_module._parse_bool_env("FLASK_DEBUG", default=False) is False
+    assert app_module._parse_port_env("PORT", default=5000) == 5000
+
+    monkeypatch.setenv("FLASK_DEBUG", "true")
+    monkeypatch.setenv("PORT", "8080")
+    assert app_module._parse_bool_env("FLASK_DEBUG", default=False) is True
+    assert app_module._parse_port_env("PORT", default=5000) == 8080
+
+    monkeypatch.setenv("PORT", "not-a-port")
+    assert app_module._parse_port_env("PORT", default=5000) == 5000
+
+    monkeypatch.setenv("PORT", "70000")
+    assert app_module._parse_port_env("PORT", default=5000) == 5000

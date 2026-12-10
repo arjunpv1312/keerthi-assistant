@@ -20,6 +20,7 @@ MODEL = "claude-haiku-5-5"
 MAX_TOKENS = 300
 MAX_HISTORY = 20
 MAX_MESSAGE_CHARS = 2000
+MAX_REQUEST_BYTES = 32 * 1024
 SYSTEM_PROMPT = (
     "You are Keerthi, a friendly, playful AI assistant girl who talks like a best "
     "friend: casual, warm, a little naughty, expressive. Keep replies to 1-2 short "
@@ -28,7 +29,31 @@ SYSTEM_PROMPT = (
 )
 
 app = Flask(__name__, static_folder="static", static_url_path="")
+app.config["MAX_CONTENT_LENGTH"] = MAX_REQUEST_BYTES
 histories = {}
+
+
+@app.after_request
+def add_security_headers(response):
+    """Apply baseline HTTP security headers and prevent caching of API responses."""
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; script-src 'self'; style-src 'self'; "
+        "img-src 'self' data:; connect-src 'self'; base-uri 'self'; "
+        "form-action 'self'; frame-ancestors 'none'",
+    )
+    if request.path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
+@app.errorhandler(413)
+def request_too_large(_error):
+    """Return JSON error when request body exceeds MAX_CONTENT_LENGTH."""
+    return jsonify({"error": "request too large"}), 413
 
 
 @app.route("/")
@@ -97,5 +122,29 @@ def chat():
     return jsonify({"reply": reply})
 
 
+def _parse_bool_env(name: str, default: bool = False) -> bool:
+    """Parse a boolean environment variable with a safe default."""
+    val = os.environ.get(name)
+    if val is None:
+        return default
+    return val.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _parse_port_env(name: str, default: int = 5000) -> int:
+    """Parse a TCP port environment variable within 1..65535."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        port = int(raw)
+    except ValueError:
+        return default
+    return port if 1 <= port <= 65535 else default
+
+
 if __name__ == "__main__":
-    app.run(debug=True, port=5000) 
+    app.run(
+        host=os.environ.get("HOST", "127.0.0.1"),
+        port=_parse_port_env("PORT", default=5000),
+        debug=_parse_bool_env("FLASK_DEBUG", default=False),
+    )
