@@ -85,14 +85,11 @@ def _add_security_headers(response):
         "form-action 'self'; frame-ancestors 'none'",
     )
     if request.path.startswith("/api/"):
-        response.headers.setdefault("Cache-Control", "no-store")
+        response.headers["Cache-Control"] = "no-store"
     elif request.path == "/":
-        response.headers.setdefault("Cache-Control", "no-cache")
-    else:
-        response.headers.setdefault(
-            "Cache-Control",
-            "public, max-age=300, must-revalidate",
-        )
+        response.headers["Cache-Control"] = "no-cache"
+    elif request.path.endswith((".js", ".css")):
+        response.headers["Cache-Control"] = "public, max-age=300, must-revalidate"
     return response
 
 
@@ -284,6 +281,7 @@ def create_app(anthropic_client=None, model: str | None = None) -> Flask:
     """Create and configure the Flask application instance."""
     flask_app = Flask(__name__, static_folder="static", static_url_path="")
     flask_app.config["MAX_CONTENT_LENGTH"] = MAX_REQUEST_BYTES
+    flask_app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 300
     flask_app.config["ANTHROPIC_CLIENT"] = anthropic_client
     flask_app.config["ANTHROPIC_MODEL"] = (
         model.strip() if isinstance(model, str) and model.strip() else None
