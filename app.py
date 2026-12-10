@@ -7,21 +7,12 @@ import time
 
 import anthropic
 from dotenv import load_dotenv
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, current_app, jsonify, request, send_from_directory
 
 load_dotenv()
 
-ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY")
-if not ANTHROPIC_API_KEY:
-    raise RuntimeError("ANTHROPIC_API_KEY missing in .env")
-
-client = anthropic.Anthropic(
-    api_key=ANTHROPIC_API_KEY,
-    timeout=20.0,
-    max_retries=2,
-)
-
-MODEL = "claude-haiku-5-5"
+DEFAULT_MODEL = "claude-haiku-4-5"
+MODEL = os.environ.get("ANTHROPIC_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL
 MAX_TOKENS = 300
 MAX_HISTORY = 20
 MAX_MESSAGE_CHARS = 2000
@@ -44,13 +35,41 @@ SYSTEM_PROMPT = (
     "performed such actions."
 )
 
-app = Flask(__name__, static_folder="static", static_url_path="")
-app.config["MAX_CONTENT_LENGTH"] = MAX_REQUEST_BYTES
+def _build_anthropic_client(api_key: str | None = None):
+    """Create an Anthropic client if an API key is available, otherwise return None."""
+    resolved_key = (api_key if api_key is not None else os.environ.get("ANTHROPIC_API_KEY", "")).strip()
+    if not resolved_key:
+        return None
+    return anthropic.Anthropic(
+        api_key=resolved_key,
+        timeout=20.0,
+        max_retries=2,
+    )
+
+
+client = _build_anthropic_client()
+client_lock = threading.Lock()
 histories = OrderedDict()
 session_last_access = {}
 histories_lock = threading.Lock()
 rate_limit_buckets = OrderedDict()
 rate_limit_lock = threading.Lock()
+
+
+def _get_anthropic_client():
+    """Return an explicitly injected client, module client, or lazily initialized client."""
+    injected = current_app.config.get("ANTHROPIC_CLIENT")
+    if injected is not None:
+        return injected
+
+    global client
+    if client is not None:
+        return client
+
+    with client_lock:
+        if client is None:
+            client = _build_anthropic_client()
+        return client
 
 
 def _check_rate_limit(client_key: str) -> tuple[bool, int]:
@@ -140,8 +159,7 @@ def _commit_turn(session_id: str, message: str, reply: str) -> None:
         session_last_access[session_id] = now
 
 
-@app.after_request
-def add_security_headers(response):
+def _add_security_headers(response):
     """Apply baseline HTTP security headers and prevent caching of API responses."""
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
@@ -157,23 +175,19 @@ def add_security_headers(response):
     return response
 
 
-@app.errorhandler(413)
-def request_too_large(_error):
+def _request_too_large(_error):
     """Return JSON error when request body exceeds MAX_CONTENT_LENGTH."""
     return jsonify({"error": "request too large"}), 413
 
 
-@app.route("/")
 def index():
-    return send_from_directory(app.static_folder, "index.html")
+    return send_from_directory(current_app.static_folder, "index.html")
 
 
-@app.route("/api/health", methods=["GET"])
 def health():
     return jsonify({"status": "ok"})
 
 
-@app.route("/api/chat", methods=["POST"])
 def chat():
     client_key = request.remote_addr or "unknown"
     allowed, retry_after = _check_rate_limit(client_key)
@@ -209,11 +223,22 @@ def chat():
     if not SESSION_ID_RE.fullmatch(session_id):
         return jsonify({"error": "invalid session_id"}), 400
 
+    anthropic_client = _get_anthropic_client()
+    if anthropic_client is None:
+        current_app.logger.error("ANTHROPIC_API_KEY is not configured")
+        return jsonify(
+            {
+                "reply": "Assistant is not configured yet.",
+                "error": "service_unavailable",
+            }
+        ), 503
+
+    model_name = current_app.config.get("ANTHROPIC_MODEL") or MODEL
     request_messages = _get_session_snapshot(session_id, message)
 
     try:
-        response = client.messages.create(
-            model=MODEL,
+        response = anthropic_client.messages.create(
+            model=model_name,
             max_tokens=MAX_TOKENS,
             system=SYSTEM_PROMPT,
             messages=request_messages,
@@ -227,7 +252,7 @@ def chat():
             or "Hmm, not sure what to say."
         )
     except Exception:
-        app.logger.exception("Claude API call failed")
+        current_app.logger.exception("Claude API call failed")
         return jsonify(
             {
                 "reply": "Oops, my brain glitched. Try again?",
@@ -237,6 +262,24 @@ def chat():
 
     _commit_turn(session_id, message, reply)
     return jsonify({"reply": reply})
+
+
+def create_app(anthropic_client=None, model: str | None = None) -> Flask:
+    """Create and configure the Flask application instance."""
+    flask_app = Flask(__name__, static_folder="static", static_url_path="")
+    flask_app.config["MAX_CONTENT_LENGTH"] = MAX_REQUEST_BYTES
+    flask_app.config["ANTHROPIC_CLIENT"] = anthropic_client
+    flask_app.config["ANTHROPIC_MODEL"] = model.strip() if isinstance(model, str) and model.strip() else None
+
+    flask_app.after_request(_add_security_headers)
+    flask_app.register_error_handler(413, _request_too_large)
+    flask_app.add_url_rule("/", view_func=index)
+    flask_app.add_url_rule("/api/health", view_func=health, methods=["GET"])
+    flask_app.add_url_rule("/api/chat", view_func=chat, methods=["POST"])
+    return flask_app
+
+
+app = create_app()
 
 
 def _parse_bool_env(name: str, default: bool = False) -> bool:
@@ -260,6 +303,8 @@ def _parse_port_env(name: str, default: int = 5000) -> int:
 
 
 if __name__ == "__main__":
+    if not os.environ.get("ANTHROPIC_API_KEY", "").strip():
+        raise RuntimeError("ANTHROPIC_API_KEY missing in environment or .env")
     app.run(
         host=os.environ.get("HOST", "127.0.0.1"),
         port=_parse_port_env("PORT", default=5000),

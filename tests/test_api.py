@@ -335,3 +335,38 @@ def test_system_prompt_and_role_cannot_be_overridden_by_payload(monkeypatch):
 
     index_html = client.get("/").get_data(as_text=True)
     assert "image analysis" not in index_html.lower()
+
+
+def test_default_model_and_create_app_without_api_key(monkeypatch):
+    assert app_module.MODEL == "claude-haiku-4-5"
+
+    # Simulate unconfigured client & missing API key -> clean 503 instead of import crash
+    monkeypatch.setattr(app_module, "client", None)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    unconfigured_app = app_module.create_app()
+    unconfigured_client = unconfigured_app.test_client()
+
+    res = unconfigured_client.post(
+        "/api/chat",
+        json={"message": "hello", "session_id": "no-key"},
+    )
+    assert res.status_code == 503
+    assert res.get_json()["error"] == "service_unavailable"
+
+    # Explicit client & custom model injection works via create_app
+    seen_models = []
+    injected_client = SimpleNamespace(
+        messages=SimpleNamespace(
+            create=lambda **kwargs: (seen_models.append(kwargs["model"]), fake_response())[1]
+        )
+    )
+    custom_app = app_module.create_app(
+        anthropic_client=injected_client,
+        model="claude-sonnet-4-6",
+    )
+    custom_res = custom_app.test_client().post(
+        "/api/chat",
+        json={"message": "hello", "session_id": "custom-model"},
+    )
+    assert custom_res.status_code == 200
+    assert seen_models == ["claude-sonnet-4-6"]
