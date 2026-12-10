@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import os
 from types import SimpleNamespace
 
@@ -143,3 +144,100 @@ def test_env_helpers_default_safely(monkeypatch):
 
     monkeypatch.setenv("PORT", "70000")
     assert app_module._parse_port_env("PORT", default=5000) == 5000
+
+
+def test_invalid_or_missing_session_id_returns_400():
+    client = app_module.app.test_client()
+
+    for bad_payload in [
+        {"message": "hi"},
+        {"message": "hi", "session_id": ""},
+        {"message": "hi", "session_id": "   "},
+        {"message": "hi", "session_id": 123},
+        {"message": "hi", "session_id": "bad/session"},
+        {"message": "hi", "session_id": "a" * 65},
+    ]:
+        response = client.post("/api/chat", json=bad_payload)
+        assert response.status_code == 400
+        assert response.get_json() == {"error": "invalid session_id"}
+
+
+def test_failed_api_call_preserves_prior_history(monkeypatch):
+    monkeypatch.setattr(
+        app_module.client.messages,
+        "create",
+        lambda **kwargs: fake_response(),
+    )
+    app_module.histories.clear()
+    client = app_module.app.test_client()
+
+    ok_res = client.post("/api/chat", json={"message": "first", "session_id": "preserve-test"})
+    assert ok_res.status_code == 200
+    assert len(app_module.histories["preserve-test"]) == 2
+
+    def fail_create(**kwargs):
+        raise RuntimeError("transient error")
+
+    monkeypatch.setattr(app_module.client.messages, "create", fail_create)
+    fail_res = client.post("/api/chat", json={"message": "second", "session_id": "preserve-test"})
+    assert fail_res.status_code == 500
+    assert app_module.histories["preserve-test"] == [
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "hello"},
+    ]
+
+
+def test_session_store_lru_eviction_and_ttl(monkeypatch):
+    monkeypatch.setattr(
+        app_module.client.messages,
+        "create",
+        lambda **kwargs: fake_response(),
+    )
+    monkeypatch.setattr(app_module, "MAX_SESSIONS", 2)
+    monkeypatch.setattr(app_module, "SESSION_TTL_SECONDS", 10)
+    now = [100.0]
+    monkeypatch.setattr(app_module.time, "monotonic", lambda: now[0])
+
+    app_module.histories.clear()
+    client = app_module.app.test_client()
+
+    assert client.post("/api/chat", json={"message": "a", "session_id": "s1"}).status_code == 200
+    assert client.post("/api/chat", json={"message": "b", "session_id": "s2"}).status_code == 200
+    # Touch s1 so s2 becomes least recently used
+    assert client.post("/api/chat", json={"message": "a2", "session_id": "s1"}).status_code == 200
+    assert client.post("/api/chat", json={"message": "c", "session_id": "s3"}).status_code == 200
+
+    assert "s1" in app_module.histories
+    assert "s3" in app_module.histories
+    assert "s2" not in app_module.histories
+
+    # Advance past TTL -> s1 and s3 should expire on next request
+    now[0] = 115.0
+    assert client.post("/api/chat", json={"message": "d", "session_id": "s4"}).status_code == 200
+    assert list(app_module.histories.keys()) == ["s4"]
+
+
+def test_concurrent_requests_preserve_valid_turns(monkeypatch):
+    monkeypatch.setattr(
+        app_module.client.messages,
+        "create",
+        lambda **kwargs: fake_response(),
+    )
+    app_module.histories.clear()
+
+    def send_one(idx: int):
+        local_client = app_module.app.test_client()
+        return local_client.post(
+            "/api/chat",
+            json={"message": f"msg-{idx}", "session_id": "concurrent-session"},
+        ).status_code
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        statuses = list(pool.map(send_one, range(16)))
+
+    assert all(code == 200 for code in statuses)
+    history = app_module.histories["concurrent-session"]
+    assert len(history) == app_module.MAX_HISTORY
+    for idx, entry in enumerate(history):
+        expected_role = "user" if idx % 2 == 0 else "assistant"
+        assert entry["role"] == expected_role

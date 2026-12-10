@@ -9,7 +9,19 @@ const newChatBtn = document.getElementById("newChatBtn");
 const LANGS = ["en-IN", "ml-IN", "ta-IN", "hi-IN"];
 let langIndex = 0;
 
-let sessionId = `session-${Date.now()}`;
+function createSessionId() {
+  if (window.crypto && typeof window.crypto.randomUUID === "function") {
+    return window.crypto.randomUUID();
+  }
+  if (window.crypto && typeof window.crypto.getRandomValues === "function") {
+    const bytes = new Uint8Array(16);
+    window.crypto.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  return `session-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+let sessionId = createSessionId();
 
 function addMessage(text, who) {
   const div = document.createElement("div");
@@ -137,7 +149,7 @@ langBtn.addEventListener("click", () => {
 });
 
 newChatBtn.addEventListener("click", () => {
-  sessionId = `session-${Date.now()}`;
+  sessionId = createSessionId();
   while (chatEl.children.length > 1) {
     chatEl.removeChild(chatEl.lastElementChild);
   }

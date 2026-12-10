@@ -1,4 +1,8 @@
+from collections import OrderedDict
 import os
+import re
+import threading
+import time
 
 import anthropic
 from dotenv import load_dotenv
@@ -21,6 +25,9 @@ MAX_TOKENS = 300
 MAX_HISTORY = 20
 MAX_MESSAGE_CHARS = 2000
 MAX_REQUEST_BYTES = 32 * 1024
+MAX_SESSIONS = 500
+SESSION_TTL_SECONDS = 3600
+SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 SYSTEM_PROMPT = (
     "You are Keerthi, a friendly, playful AI assistant girl who talks like a best "
     "friend: casual, warm, a little naughty, expressive. Keep replies to 1-2 short "
@@ -30,7 +37,71 @@ SYSTEM_PROMPT = (
 
 app = Flask(__name__, static_folder="static", static_url_path="")
 app.config["MAX_CONTENT_LENGTH"] = MAX_REQUEST_BYTES
-histories = {}
+histories = OrderedDict()
+session_last_access = {}
+histories_lock = threading.Lock()
+
+
+def _evict_expired_sessions(now: float) -> None:
+    """Remove expired sessions and stale timestamp entries. Caller must hold histories_lock."""
+    for sid in list(session_last_access):
+        if sid not in histories:
+            del session_last_access[sid]
+
+    expired = [
+        sid
+        for sid in histories
+        if now - session_last_access.get(sid, now) > SESSION_TTL_SECONDS
+    ]
+    for sid in expired:
+        del histories[sid]
+        session_last_access.pop(sid, None)
+
+
+def _evict_if_full() -> None:
+    """Evict least-recently-used sessions until below MAX_SESSIONS. Caller must hold histories_lock."""
+    while len(histories) >= MAX_SESSIONS:
+        evicted_id, _ = histories.popitem(last=False)
+        session_last_access.pop(evicted_id, None)
+
+
+def _trim_history(messages: list) -> None:
+    """Cap conversation history at MAX_HISTORY and ensure it starts with a user turn."""
+    del messages[:-MAX_HISTORY]
+    if messages and messages[0]["role"] != "user":
+        del messages[0]
+
+
+def _get_session_snapshot(session_id: str, message: str) -> list:
+    """Touch or create a session and return a trimmed message list snapshot for the API call."""
+    now = time.monotonic()
+    with histories_lock:
+        _evict_expired_sessions(now)
+        if session_id in histories:
+            histories.move_to_end(session_id)
+        else:
+            _evict_if_full()
+            histories[session_id] = []
+        session_last_access[session_id] = now
+
+        snapshot = list(histories[session_id]) + [{"role": "user", "content": message}]
+        _trim_history(snapshot)
+        return snapshot
+
+
+def _commit_turn(session_id: str, message: str, reply: str) -> None:
+    """Append a completed user/assistant turn to session history."""
+    now = time.monotonic()
+    with histories_lock:
+        if session_id not in histories:
+            _evict_if_full()
+            histories[session_id] = []
+        history = histories[session_id]
+        history.append({"role": "user", "content": message})
+        history.append({"role": "assistant", "content": reply})
+        _trim_history(history)
+        histories.move_to_end(session_id)
+        session_last_access[session_id] = now
 
 
 @app.after_request
@@ -82,23 +153,21 @@ def chat():
     if len(message) > MAX_MESSAGE_CHARS:
         return jsonify({"error": "message too long"}), 400
 
-    session_id = data.get("session_id", "default")
-    if not isinstance(session_id, str):
+    raw_session_id = data.get("session_id")
+    if not isinstance(raw_session_id, str):
         return jsonify({"error": "invalid session_id"}), 400
-    session_id = session_id.strip() or "default"
+    session_id = raw_session_id.strip()
+    if not SESSION_ID_RE.fullmatch(session_id):
+        return jsonify({"error": "invalid session_id"}), 400
 
-    history = histories.setdefault(session_id, [])
-    history.append({"role": "user", "content": message})
-    del history[:-MAX_HISTORY]
-    if history and history[0]["role"] != "user":
-        del history[0]
+    request_messages = _get_session_snapshot(session_id, message)
 
     try:
         response = client.messages.create(
             model=MODEL,
             max_tokens=MAX_TOKENS,
             system=SYSTEM_PROMPT,
-            messages=history,
+            messages=request_messages,
         )
         reply = (
             "".join(
@@ -109,7 +178,6 @@ def chat():
             or "Hmm, not sure what to say."
         )
     except Exception as e:
-        history.pop()
         app.logger.exception("Claude API call failed")
         return jsonify(
             {
@@ -118,7 +186,7 @@ def chat():
             }
         ), 500
 
-    history.append({"role": "assistant", "content": reply})
+    _commit_turn(session_id, message, reply)
     return jsonify({"reply": reply})
 
 
