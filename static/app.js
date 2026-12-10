@@ -1,4 +1,5 @@
 const chatEl = document.getElementById("chat");
+const composerForm = document.getElementById("composerForm");
 const textInput = document.getElementById("textInput");
 const sendBtn = document.getElementById("sendBtn");
 const micBtn = document.getElementById("micBtn");
@@ -232,6 +233,17 @@ if (SpeechRecognition) {
   const recognition = new SpeechRecognition();
   let isListening = false;
 
+  const setListeningState = (listening) => {
+    isListening = listening;
+    micBtn.classList.toggle("listening", listening);
+    micBtn.setAttribute("aria-pressed", listening ? "true" : "false");
+    micBtn.setAttribute(
+      "aria-label",
+      listening ? "Stop voice input" : "Start voice input",
+    );
+    micBtn.title = listening ? "Click to stop" : "Click to talk";
+  };
+
   recognition.continuous = false;
   recognition.interimResults = false;
   recognition.onresult = (event) => {
@@ -246,26 +258,29 @@ if (SpeechRecognition) {
       statusEl.textContent = SPEECH_ERROR_MSG;
     }
   };
-  recognition.onerror = () => {
+  recognition.onerror = (event) => {
+    if (event && event.error === "aborted") return;
     statusEl.textContent = SPEECH_ERROR_MSG;
   };
   recognition.onend = () => {
-    isListening = false;
-    micBtn.classList.remove("listening");
+    setListeningState(false);
   };
 
   micBtn.addEventListener("click", () => {
-    if (isListening) return;
+    if (isListening) {
+      statusEl.textContent = "";
+      recognition.stop();
+      setListeningState(false);
+      return;
+    }
 
     recognition.lang = LANG_OPTIONS[langIndex].code;
-    isListening = true;
-    micBtn.classList.add("listening");
+    setListeningState(true);
     statusEl.textContent = "Listening…";
     try {
       recognition.start();
     } catch (err) {
-      isListening = false;
-      micBtn.classList.remove("listening");
+      setListeningState(false);
       statusEl.textContent = SPEECH_ERROR_MSG;
     }
   });
@@ -274,19 +289,27 @@ if (SpeechRecognition) {
   micBtn.title = "Speech recognition is not supported in this browser.";
 }
 
-sendBtn.addEventListener("click", () => sendMessage(textInput.value));
+composerForm.addEventListener("submit", (e) => {
+  e.preventDefault();
+  sendMessage(textInput.value);
+});
 
 textInput.addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
+  if (e.key === "Enter" && (e.isComposing || e.keyCode === 229)) {
     e.preventDefault();
-    sendMessage(textInput.value);
   }
 });
 
-langBtn.textContent = LANG_OPTIONS[langIndex].label;
+function updateLangButton() {
+  const { label } = LANG_OPTIONS[langIndex];
+  langBtn.textContent = label;
+  langBtn.setAttribute("aria-label", `Switch voice language, current: ${label}`);
+}
+
+updateLangButton();
 langBtn.addEventListener("click", () => {
   langIndex = (langIndex + 1) % LANG_OPTIONS.length;
-  langBtn.textContent = LANG_OPTIONS[langIndex].label;
+  updateLangButton();
 });
 
 newChatBtn.addEventListener("click", () => {

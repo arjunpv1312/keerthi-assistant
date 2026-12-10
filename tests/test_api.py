@@ -445,3 +445,13 @@ def test_static_asset_cache_headers():
         client.get("/style.css").headers.get("Cache-Control")
         == "public, max-age=300, must-revalidate"
     )
+
+
+def test_index_has_accessible_controls():
+    client = app_module.app.test_client()
+    html = client.get("/").get_data(as_text=True)
+
+    assert '<button type="button" class="lang-btn" id="langBtn"' in html
+    assert 'role="log"' in html
+    assert 'aria-label="Message Keerthi"' in html
+    assert "Hold to talk" not in html

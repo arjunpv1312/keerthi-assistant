@@ -3,7 +3,7 @@
 
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>Keerthi</title>
   <link rel="stylesheet" href="style.css">
 </head>
@@ -16,22 +16,24 @@
         <span class="brand-tag">your friendly ai</span>
       </div>
       <div class="topbar-actions">
-        <button class="new-chat-btn" id="newChatBtn">New chat</button>
-        <div class="lang-btn" id="langBtn">EN</div>
+        <button type="button" class="new-chat-btn" id="newChatBtn">New chat</button>
+        <button type="button" class="lang-btn" id="langBtn" title="Switch language" aria-label="Switch voice language, current: EN">EN</button>
       </div>
     </header>
-    <main class="chat" id="chat">
+    <main class="chat" id="chat" role="log" aria-live="polite" aria-label="Chat messages">
       <div class="msg msg-system">
         Hey! I'm Keerthi. Talk or type to me about anything — coding help, ideas, everyday questions, whatever. 😊
       </div>
     </main>
     <div id="status" class="status" aria-live="polite"></div>
-    <footer class="composer">
-      <button class="mic-btn" id="micBtn" title="Hold to talk">
-        🎤
-      </button>
-      <input type="text" id="textInput" placeholder="Type or talk to me...">
-      <button class="send-btn" id="sendBtn">Send</button>
+    <footer class="composer-wrap">
+      <form class="composer" id="composerForm">
+        <button type="button" class="mic-btn" id="micBtn" title="Click to talk" aria-label="Start voice input" aria-pressed="false">
+          🎤
+        </button>
+        <input type="text" id="textInput" placeholder="Type or talk to me..." aria-label="Message Keerthi" autocomplete="off">
+        <button type="submit" class="send-btn" id="sendBtn">Send</button>
+      </form>
     </footer>
   </div>
   <script src="app.js"></script>
