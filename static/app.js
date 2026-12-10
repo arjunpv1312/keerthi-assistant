@@ -63,6 +63,40 @@ function setComposerDisabled(disabled) {
   micBtn.disabled = disabled || !speechSupported;
 }
 
+async function readChatStream(res, onEvent) {
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  const processFrame = (frame) => {
+    for (const line of frame.split("\n")) {
+      if (!line.startsWith("data:")) continue;
+      const raw = line.slice(5).trim();
+      if (!raw) continue;
+      try {
+        onEvent(JSON.parse(raw));
+      } catch (_err) {
+        // Ignore malformed SSE payload frames
+      }
+    }
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+    const frames = buffer.split("\n\n");
+    buffer = frames.pop() ?? "";
+    for (const frame of frames) {
+      processFrame(frame);
+    }
+  }
+  buffer += decoder.decode().replace(/\r\n/g, "\n");
+  if (buffer.trim()) {
+    processFrame(buffer);
+  }
+}
+
 async function sendMessage(text) {
   const trimmed = text.trim();
   if (!trimmed || isSending) return;
@@ -84,29 +118,71 @@ async function sendMessage(text) {
     () => controller.abort("timeout"),
     REQUEST_TIMEOUT_MS,
   );
+  let hasFinalized = false;
 
   try {
-    const res = await fetch("/api/chat", {
+    const useStream = typeof ReadableStream !== "undefined";
+    const endpoint = useStream ? "/api/chat/stream" : "/api/chat";
+    const res = await fetch(endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ message: trimmed, session_id: sessionId }),
       signal: controller.signal,
     });
-    const data = await parseJsonSafe(res);
 
     if (!res.ok) {
+      const data = await parseJsonSafe(res);
       const errMsg =
         (data && (data.reply || data.error)) ||
         `Request failed (${res.status}).`;
-      addMessage(errMsg, "assistant");
+      typingBubble.textContent = errMsg;
+      hasFinalized = true;
       return;
     }
 
+    if (useStream && res.body) {
+      let streamedText = "";
+      let streamReply = "";
+      let streamError = "";
+
+      await readChatStream(res, (evt) => {
+        if (evt.type === "delta" && typeof evt.text === "string") {
+          streamedText += evt.text;
+          typingBubble.textContent = streamedText;
+          chatEl.scrollTop = chatEl.scrollHeight;
+        } else if (evt.type === "done") {
+          streamReply = evt.reply || streamedText;
+        } else if (evt.type === "error") {
+          streamError = evt.reply || evt.error || "Oops, something went wrong. Try again?";
+        }
+      });
+
+      if (streamError) {
+        typingBubble.textContent = streamError;
+        hasFinalized = true;
+        return;
+      }
+
+      const finalReply = streamReply || streamedText;
+      if (finalReply) {
+        typingBubble.textContent = finalReply;
+        hasFinalized = true;
+        speak(finalReply);
+      } else {
+        typingBubble.textContent = "Oops, received an empty response. Try again?";
+        hasFinalized = true;
+      }
+      return;
+    }
+
+    const data = await parseJsonSafe(res);
     if (data && data.reply) {
-      addMessage(data.reply, "assistant");
+      typingBubble.textContent = data.reply;
+      hasFinalized = true;
       speak(data.reply);
     } else {
-      addMessage("Oops, received an empty response. Try again?", "assistant");
+      typingBubble.textContent = "Oops, received an empty response. Try again?";
+      hasFinalized = true;
     }
   } catch (err) {
     if (controller.signal.aborted && controller.signal.reason === "reset") {
@@ -116,16 +192,20 @@ async function sendMessage(text) {
       (controller.signal.aborted && controller.signal.reason === "timeout") ||
       (err && err.name === "AbortError")
     ) {
-      addMessage("Request timed out. Try again?", "assistant");
+      typingBubble.textContent = "Request timed out. Try again?";
+      hasFinalized = true;
       return;
     }
-    addMessage("Oops, something went wrong. Try again?", "assistant");
+    typingBubble.textContent = "Oops, something went wrong. Try again?";
+    hasFinalized = true;
   } finally {
     window.clearTimeout(timeoutId);
     if (activeController === controller) {
       activeController = null;
     }
-    typingBubble.remove();
+    if (!hasFinalized) {
+      typingBubble.remove();
+    }
     isSending = false;
     setComposerDisabled(false);
     textInput.focus();

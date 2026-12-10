@@ -370,3 +370,78 @@ def test_default_model_and_create_app_without_api_key(monkeypatch):
     )
     assert custom_res.status_code == 200
     assert seen_models == ["claude-sonnet-4-6"]
+
+
+def test_chat_stream_streams_deltas_and_commits_history():
+    class FakeStream:
+        def __init__(self, chunks, fail=False):
+            self._chunks = chunks
+            self._fail = fail
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        @property
+        def text_stream(self):
+            for chunk in self._chunks:
+                yield chunk
+            if self._fail:
+                raise RuntimeError("stream interrupted")
+
+    fake_client = SimpleNamespace(
+        messages=SimpleNamespace(
+            stream=lambda **kwargs: FakeStream(["Hey ", "there!"])
+        )
+    )
+    stream_app = app_module.create_app(anthropic_client=fake_client)
+    test_client = stream_app.test_client()
+
+    res = test_client.post(
+        "/api/chat/stream",
+        json={"message": "hi", "session_id": "stream-ok"},
+    )
+    assert res.status_code == 200
+    assert "text/event-stream" in res.content_type
+    assert res.headers.get("Cache-Control") == "no-store"
+
+    body = res.get_data(as_text=True)
+    assert '{"type": "delta", "text": "Hey "}' in body
+    assert '{"type": "delta", "text": "there!"}' in body
+    assert '{"type": "done", "reply": "Hey there!"}' in body
+    assert app_module.histories["stream-ok"] == [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "Hey there!"},
+    ]
+
+    # Mid-stream failure must not commit partial turn or leak exception name
+    failing_client = SimpleNamespace(
+        messages=SimpleNamespace(
+            stream=lambda **kwargs: FakeStream(["Partial "], fail=True)
+        )
+    )
+    failing_app = app_module.create_app(anthropic_client=failing_client)
+    fail_res = failing_app.test_client().post(
+        "/api/chat/stream",
+        json={"message": "oops", "session_id": "stream-fail"},
+    )
+    fail_body = fail_res.get_data(as_text=True)
+    assert '"type": "error"' in fail_body
+    assert '"error": "upstream_error"' in fail_body
+    assert "RuntimeError" not in fail_body
+    assert app_module.histories["stream-fail"] == []
+
+
+def test_static_asset_cache_headers():
+    client = app_module.app.test_client()
+    assert client.get("/").headers.get("Cache-Control") == "no-cache"
+    assert (
+        client.get("/app.js").headers.get("Cache-Control")
+        == "public, max-age=300, must-revalidate"
+    )
+    assert (
+        client.get("/style.css").headers.get("Cache-Control")
+        == "public, max-age=300, must-revalidate"
+    )

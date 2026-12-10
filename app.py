@@ -1,9 +1,10 @@
+import json
 import os
 import threading
 import time
 
 import anthropic
-from flask import Flask, current_app, jsonify, request, send_from_directory
+from flask import Flask, Response, current_app, jsonify, request, send_from_directory, stream_with_context
 
 from config import (
     DEFAULT_MODEL,
@@ -85,6 +86,13 @@ def _add_security_headers(response):
     )
     if request.path.startswith("/api/"):
         response.headers.setdefault("Cache-Control", "no-store")
+    elif request.path == "/":
+        response.headers.setdefault("Cache-Control", "no-cache")
+    else:
+        response.headers.setdefault(
+            "Cache-Control",
+            "public, max-age=300, must-revalidate",
+        )
     return response
 
 
@@ -126,7 +134,8 @@ def _parse_chat_payload(data):
     return (message, session_id), None
 
 
-def chat():
+def _prepare_chat_request():
+    """Run rate limiting, payload validation, and client/history prep for chat handlers."""
     client_key = request.remote_addr or "unknown"
     allowed, retry_after = rate_limiter.check(
         client_key,
@@ -143,22 +152,25 @@ def chat():
         )
         response.status_code = 429
         response.headers["Retry-After"] = str(retry_after)
-        return response
+        return None, response
 
     parsed, error_response = _parse_chat_payload(request.get_json(silent=True))
     if error_response is not None:
-        return error_response
+        return None, error_response
     message, session_id = parsed
 
     anthropic_client = _get_anthropic_client()
     if anthropic_client is None:
         current_app.logger.error("ANTHROPIC_API_KEY is not configured")
-        return jsonify(
-            {
-                "reply": "Assistant is not configured yet.",
-                "error": "service_unavailable",
-            }
-        ), 503
+        return None, (
+            jsonify(
+                {
+                    "reply": "Assistant is not configured yet.",
+                    "error": "service_unavailable",
+                }
+            ),
+            503,
+        )
 
     model_name = current_app.config.get("ANTHROPIC_MODEL") or MODEL
     request_messages = session_store.get_snapshot(
@@ -169,6 +181,14 @@ def chat():
         max_sessions=MAX_SESSIONS,
         ttl_seconds=SESSION_TTL_SECONDS,
     )
+    return (session_id, message, anthropic_client, model_name, request_messages), None
+
+
+def chat():
+    prepared, error_response = _prepare_chat_request()
+    if error_response is not None:
+        return error_response
+    session_id, message, anthropic_client, model_name, request_messages = prepared
 
     try:
         response = anthropic_client.messages.create(
@@ -205,6 +225,61 @@ def chat():
     return jsonify({"reply": reply})
 
 
+def _sse_event(payload: dict) -> str:
+    """Format a dictionary as an SSE data frame."""
+    return f"data: {json.dumps(payload)}\n\n"
+
+
+def chat_stream():
+    """Stream assistant text deltas over Server-Sent Events."""
+    prepared, error_response = _prepare_chat_request()
+    if error_response is not None:
+        return error_response
+    session_id, message, anthropic_client, model_name, request_messages = prepared
+    logger = current_app.logger
+
+    def generate():
+        chunks = []
+        try:
+            with anthropic_client.messages.stream(
+                model=model_name,
+                max_tokens=MAX_TOKENS,
+                system=SYSTEM_PROMPT,
+                messages=request_messages,
+            ) as stream:
+                for text_chunk in stream.text_stream:
+                    if text_chunk:
+                        chunks.append(text_chunk)
+                        yield _sse_event({"type": "delta", "text": text_chunk})
+        except Exception:
+            logger.exception("Claude streaming API call failed")
+            yield _sse_event(
+                {
+                    "type": "error",
+                    "error": "upstream_error",
+                    "reply": "Oops, my brain glitched. Try again?",
+                }
+            )
+            return
+
+        reply = "".join(chunks).strip() or "Hmm, not sure what to say."
+        session_store.commit_turn(
+            session_id,
+            message,
+            reply,
+            now=time.monotonic(),
+            max_history=MAX_HISTORY,
+            max_sessions=MAX_SESSIONS,
+        )
+        yield _sse_event({"type": "done", "reply": reply})
+
+    return Response(
+        stream_with_context(generate()),
+        mimetype="text/event-stream",
+        headers={"X-Accel-Buffering": "no"},
+    )
+
+
 def create_app(anthropic_client=None, model: str | None = None) -> Flask:
     """Create and configure the Flask application instance."""
     flask_app = Flask(__name__, static_folder="static", static_url_path="")
@@ -219,6 +294,7 @@ def create_app(anthropic_client=None, model: str | None = None) -> Flask:
     flask_app.add_url_rule("/", view_func=index)
     flask_app.add_url_rule("/api/health", view_func=health, methods=["GET"])
     flask_app.add_url_rule("/api/chat", view_func=chat, methods=["POST"])
+    flask_app.add_url_rule("/api/chat/stream", view_func=chat_stream, methods=["POST"])
     return flask_app
 
 
