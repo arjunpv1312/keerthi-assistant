@@ -64,10 +64,12 @@ class SessionStore:
         max_history: int = 20,
         max_sessions: int = 500,
         ttl_seconds: int = 3600,
+        db_store=None,
     ) -> None:
         self.max_history = max_history
         self.max_sessions = max_sessions
         self.ttl_seconds = ttl_seconds
+        self.db_store = db_store
         self.histories: OrderedDict[str, list[dict[str, str]]] = OrderedDict()
         self.last_access: dict[str, float] = {}
         self.lock = threading.Lock()
@@ -120,7 +122,12 @@ class SessionStore:
                 self.histories.move_to_end(session_id)
             else:
                 self._evict_if_full(session_cap)
-                self.histories[session_id] = []
+                if self.db_store is not None:
+                    self.histories[session_id] = self.db_store.get_recent_messages(
+                        session_id, limit=history_cap
+                    )
+                else:
+                    self.histories[session_id] = []
             self.last_access[session_id] = now
 
             snapshot = list(self.histories[session_id]) + [
@@ -145,13 +152,21 @@ class SessionStore:
         with self.lock:
             if session_id not in self.histories:
                 self._evict_if_full(session_cap)
-                self.histories[session_id] = []
+                if self.db_store is not None:
+                    self.histories[session_id] = self.db_store.get_recent_messages(
+                        session_id, limit=history_cap
+                    )
+                else:
+                    self.histories[session_id] = []
             history = self.histories[session_id]
             history.append({"role": "user", "content": message})
             history.append({"role": "assistant", "content": reply})
             self._trim_history(history, history_cap)
             self.histories.move_to_end(session_id)
             self.last_access[session_id] = now
+
+        if self.db_store is not None:
+            self.db_store.append_turn(session_id, message, reply)
 
     def clear(self) -> None:
         """Clear all stored sessions and access timestamps."""

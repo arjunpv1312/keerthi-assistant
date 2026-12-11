@@ -7,12 +7,16 @@ import anthropic
 from flask import Flask, Response, current_app, jsonify, request, send_from_directory, stream_with_context
 
 from config import (
+    DB_PATH,
     DEFAULT_MODEL,
     MAX_HISTORY,
     MAX_MESSAGE_CHARS,
     MAX_RATE_LIMIT_KEYS,
     MAX_REQUEST_BYTES,
     MAX_SESSIONS,
+    MAX_TIMER_DELAY_SECONDS,
+    MAX_TIMER_LABEL_CHARS,
+    MAX_TIMERS_PER_SESSION,
     MAX_TOKENS,
     MODEL,
     RATE_LIMIT_MAX_REQUESTS,
@@ -20,9 +24,11 @@ from config import (
     SESSION_ID_RE,
     SESSION_TTL_SECONDS,
     SYSTEM_PROMPT,
+    TIMER_CHECK_INTERVAL_SECONDS,
     parse_bool_env as _parse_bool_env,
     parse_port_env as _parse_port_env,
 )
+from db import SQLiteStore, TimerWatcher
 from stores import SessionStore, SlidingWindowRateLimiter
 
 
@@ -42,10 +48,12 @@ def _build_anthropic_client(api_key: str | None = None):
 
 client = _build_anthropic_client()
 client_lock = threading.Lock()
+db_store = SQLiteStore(DB_PATH)
 session_store = SessionStore(
     max_history=MAX_HISTORY,
     max_sessions=MAX_SESSIONS,
     ttl_seconds=SESSION_TTL_SECONDS,
+    db_store=db_store,
 )
 rate_limiter = SlidingWindowRateLimiter(
     max_requests=RATE_LIMIT_MAX_REQUESTS,
@@ -55,6 +63,13 @@ rate_limiter = SlidingWindowRateLimiter(
 histories = session_store.histories
 session_last_access = session_store.last_access
 rate_limit_buckets = rate_limiter.buckets
+
+
+def _get_stores():
+    """Return active (db_store, session_store) for the current Flask app."""
+    active_db = current_app.config.get("DB_STORE") or db_store
+    active_sessions = current_app.config.get("SESSION_STORE") or session_store
+    return active_db, active_sessions
 
 
 def _get_anthropic_client():
@@ -106,6 +121,16 @@ def health():
     return jsonify({"status": "ok"})
 
 
+def _validate_session_id(raw_session_id):
+    """Validate and normalize session_id, returning (session_id, error_response)."""
+    if not isinstance(raw_session_id, str):
+        return None, (jsonify({"error": "invalid session_id"}), 400)
+    session_id = raw_session_id.strip()
+    if not SESSION_ID_RE.fullmatch(session_id):
+        return None, (jsonify({"error": "invalid session_id"}), 400)
+    return session_id, None
+
+
 def _parse_chat_payload(data):
     """Validate and extract (message, session_id) or return a (response, status) error."""
     if not isinstance(data, dict):
@@ -121,18 +146,15 @@ def _parse_chat_payload(data):
     if len(message) > MAX_MESSAGE_CHARS:
         return None, (jsonify({"error": "message too long"}), 400)
 
-    raw_session_id = data.get("session_id")
-    if not isinstance(raw_session_id, str):
-        return None, (jsonify({"error": "invalid session_id"}), 400)
-    session_id = raw_session_id.strip()
-    if not SESSION_ID_RE.fullmatch(session_id):
-        return None, (jsonify({"error": "invalid session_id"}), 400)
+    session_id, session_err = _validate_session_id(data.get("session_id"))
+    if session_err is not None:
+        return None, session_err
 
     return (message, session_id), None
 
 
-def _prepare_chat_request():
-    """Run rate limiting, payload validation, and client/history prep for chat handlers."""
+def _enforce_rate_limit():
+    """Return a 429 response if the caller exceeded the rate limit, else None."""
     client_key = request.remote_addr or "unknown"
     allowed, retry_after = rate_limiter.check(
         client_key,
@@ -140,16 +162,24 @@ def _prepare_chat_request():
         max_requests=RATE_LIMIT_MAX_REQUESTS,
         window_seconds=RATE_LIMIT_WINDOW_SECONDS,
     )
-    if not allowed:
-        response = jsonify(
-            {
-                "error": "rate limit exceeded",
-                "reply": "Whoa, slow down a bit! Try again in a moment.",
-            }
-        )
-        response.status_code = 429
-        response.headers["Retry-After"] = str(retry_after)
-        return None, response
+    if allowed:
+        return None
+    response = jsonify(
+        {
+            "error": "rate limit exceeded",
+            "reply": "Whoa, slow down a bit! Try again in a moment.",
+        }
+    )
+    response.status_code = 429
+    response.headers["Retry-After"] = str(retry_after)
+    return response
+
+
+def _prepare_chat_request():
+    """Run rate limiting, payload validation, and client/history prep for chat handlers."""
+    limit_response = _enforce_rate_limit()
+    if limit_response is not None:
+        return None, limit_response
 
     parsed, error_response = _parse_chat_payload(request.get_json(silent=True))
     if error_response is not None:
@@ -170,7 +200,8 @@ def _prepare_chat_request():
         )
 
     model_name = current_app.config.get("ANTHROPIC_MODEL") or MODEL
-    request_messages = session_store.get_snapshot(
+    _, active_sessions = _get_stores()
+    request_messages = active_sessions.get_snapshot(
         session_id,
         message,
         now=time.monotonic(),
@@ -178,14 +209,28 @@ def _prepare_chat_request():
         max_sessions=MAX_SESSIONS,
         ttl_seconds=SESSION_TTL_SECONDS,
     )
-    return (session_id, message, anthropic_client, model_name, request_messages), None
+    return (
+        session_id,
+        message,
+        anthropic_client,
+        model_name,
+        request_messages,
+        active_sessions,
+    ), None
 
 
 def chat():
     prepared, error_response = _prepare_chat_request()
     if error_response is not None:
         return error_response
-    session_id, message, anthropic_client, model_name, request_messages = prepared
+    (
+        session_id,
+        message,
+        anthropic_client,
+        model_name,
+        request_messages,
+        active_sessions,
+    ) = prepared
 
     try:
         response = anthropic_client.messages.create(
@@ -211,7 +256,7 @@ def chat():
             }
         ), 500
 
-    session_store.commit_turn(
+    active_sessions.commit_turn(
         session_id,
         message,
         reply,
@@ -232,7 +277,14 @@ def chat_stream():
     prepared, error_response = _prepare_chat_request()
     if error_response is not None:
         return error_response
-    session_id, message, anthropic_client, model_name, request_messages = prepared
+    (
+        session_id,
+        message,
+        anthropic_client,
+        model_name,
+        request_messages,
+        active_sessions,
+    ) = prepared
     logger = current_app.logger
 
     def generate():
@@ -260,7 +312,7 @@ def chat_stream():
             return
 
         reply = "".join(chunks).strip() or "Hmm, not sure what to say."
-        session_store.commit_turn(
+        active_sessions.commit_turn(
             session_id,
             message,
             reply,
@@ -277,7 +329,107 @@ def chat_stream():
     )
 
 
-def create_app(anthropic_client=None, model: str | None = None) -> Flask:
+def list_messages():
+    """Return persisted messages for a validated session_id."""
+    session_id, err = _validate_session_id(request.args.get("session_id"))
+    if err is not None:
+        return err
+
+    raw_limit = request.args.get("limit", "50")
+    try:
+        limit = max(1, min(100, int(raw_limit)))
+    except ValueError:
+        return jsonify({"error": "invalid limit"}), 400
+
+    active_db, _ = _get_stores()
+    return jsonify({"messages": active_db.list_messages(session_id, limit=limit)})
+
+
+def list_timers():
+    """Return pending timers scoped to a validated session_id."""
+    session_id, err = _validate_session_id(request.args.get("session_id"))
+    if err is not None:
+        return err
+
+    active_db, _ = _get_stores()
+    return jsonify({"timers": active_db.list_timers(session_id)})
+
+
+def create_timer():
+    """Create a pending timer for a validated session_id."""
+    limit_response = _enforce_rate_limit()
+    if limit_response is not None:
+        return limit_response
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "invalid request"}), 400
+
+    session_id, err = _validate_session_id(data.get("session_id"))
+    if err is not None:
+        return err
+
+    raw_label = data.get("label", "")
+    if not isinstance(raw_label, str):
+        return jsonify({"error": "label must be a string"}), 400
+    label = raw_label.strip()
+    if not label:
+        return jsonify({"error": "empty label"}), 400
+    if len(label) > MAX_TIMER_LABEL_CHARS:
+        return jsonify({"error": "label too long"}), 400
+
+    delay = data.get("delay_seconds")
+    if isinstance(delay, bool) or not isinstance(delay, (int, float)):
+        return jsonify({"error": "invalid delay_seconds"}), 400
+    if delay <= 0 or delay > MAX_TIMER_DELAY_SECONDS:
+        return jsonify({"error": "delay_seconds out of range"}), 400
+
+    now = time.time()
+    active_db, _ = _get_stores()
+    timer = active_db.create_timer(
+        session_id=session_id,
+        label=label,
+        due_at=now + float(delay),
+        created_at=now,
+        max_per_session=MAX_TIMERS_PER_SESSION,
+    )
+    if timer is None:
+        return jsonify({"error": "too many pending timers"}), 429
+    return jsonify({"timer": timer}), 201
+
+
+def delete_timer(timer_id: int):
+    """Cancel a timer belonging to session_id."""
+    session_id, err = _validate_session_id(request.args.get("session_id"))
+    if err is not None:
+        return err
+
+    active_db, _ = _get_stores()
+    if not active_db.delete_timer(session_id, timer_id):
+        return jsonify({"error": "timer not found"}), 404
+    return jsonify({"deleted": True})
+
+
+def poll_timers():
+    """Fire and return newly triggered timers for session_id."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "invalid request"}), 400
+
+    session_id, err = _validate_session_id(data.get("session_id"))
+    if err is not None:
+        return err
+
+    active_db, _ = _get_stores()
+    fired = active_db.poll_fired_timers(session_id, now=time.time())
+    return jsonify({"fired": fired})
+
+
+def create_app(
+    anthropic_client=None,
+    model: str | None = None,
+    db_path: str | None = None,
+) -> Flask:
     """Create and configure the Flask application instance."""
     flask_app = Flask(__name__, static_folder="static", static_url_path="")
     flask_app.config["MAX_CONTENT_LENGTH"] = MAX_REQUEST_BYTES
@@ -287,12 +439,29 @@ def create_app(anthropic_client=None, model: str | None = None) -> Flask:
         model.strip() if isinstance(model, str) and model.strip() else None
     )
 
+    if db_path is not None:
+        custom_db = SQLiteStore(db_path)
+        flask_app.config["DB_STORE"] = custom_db
+        flask_app.config["SESSION_STORE"] = SessionStore(
+            max_history=MAX_HISTORY,
+            max_sessions=MAX_SESSIONS,
+            ttl_seconds=SESSION_TTL_SECONDS,
+            db_store=custom_db,
+        )
+
     flask_app.after_request(_add_security_headers)
     flask_app.register_error_handler(413, _request_too_large)
     flask_app.add_url_rule("/", view_func=index)
     flask_app.add_url_rule("/api/health", view_func=health, methods=["GET"])
     flask_app.add_url_rule("/api/chat", view_func=chat, methods=["POST"])
     flask_app.add_url_rule("/api/chat/stream", view_func=chat_stream, methods=["POST"])
+    flask_app.add_url_rule("/api/messages", view_func=list_messages, methods=["GET"])
+    flask_app.add_url_rule("/api/timers", view_func=list_timers, methods=["GET"])
+    flask_app.add_url_rule("/api/timers", view_func=create_timer, methods=["POST"])
+    flask_app.add_url_rule(
+        "/api/timers/<int:timer_id>", view_func=delete_timer, methods=["DELETE"]
+    )
+    flask_app.add_url_rule("/api/timers/poll", view_func=poll_timers, methods=["POST"])
     return flask_app
 
 
@@ -302,8 +471,13 @@ app = create_app()
 if __name__ == "__main__":
     if not os.environ.get("ANTHROPIC_API_KEY", "").strip():
         raise RuntimeError("ANTHROPIC_API_KEY missing in environment or .env")
-    app.run(
-        host=os.environ.get("HOST", "127.0.0.1"),
-        port=_parse_port_env("PORT", default=5000),
-        debug=_parse_bool_env("FLASK_DEBUG", default=False),
-    )
+    watcher = TimerWatcher(db_store, interval_seconds=TIMER_CHECK_INTERVAL_SECONDS)
+    watcher.start()
+    try:
+        app.run(
+            host=os.environ.get("HOST", "127.0.0.1"),
+            port=_parse_port_env("PORT", default=5000),
+            debug=_parse_bool_env("FLASK_DEBUG", default=False),
+        )
+    finally:
+        watcher.stop()

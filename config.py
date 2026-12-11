@@ -17,6 +17,11 @@ SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 RATE_LIMIT_WINDOW_SECONDS = 60
 RATE_LIMIT_MAX_REQUESTS = 30
 MAX_RATE_LIMIT_KEYS = 2000
+DB_PATH = os.environ.get("KEERTHI_DB_PATH", "keerthi.db").strip() or "keerthi.db"
+MAX_TIMER_LABEL_CHARS = 120
+MAX_TIMER_DELAY_SECONDS = 86400
+MAX_TIMERS_PER_SESSION = 20
+TIMER_CHECK_INTERVAL_SECONDS = 15.0
 
 SYSTEM_PROMPT = (
     "You are Keerthi, a friendly, playful AI assistant girl who talks like a best "
