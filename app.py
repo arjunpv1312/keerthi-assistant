@@ -9,6 +9,8 @@ from flask import Flask, Response, current_app, jsonify, request, send_from_dire
 from config import (
     DB_PATH,
     DEFAULT_MODEL,
+    EMAIL_DRAFT_TTL_SECONDS,
+    MAX_EMAIL_DRAFTS_PER_SESSION,
     MAX_HISTORY,
     MAX_MESSAGE_CHARS,
     MAX_RATE_LIMIT_KEYS,
@@ -29,6 +31,14 @@ from config import (
     parse_port_env as _parse_port_env,
 )
 from db import SQLiteStore, TimerWatcher
+from email_service import (
+    EMAIL_TOOL_SCHEMA,
+    EmailNotConfiguredError,
+    generate_confirm_token,
+    hash_confirm_token,
+    send_smtp_email,
+    validate_email_fields,
+)
 from stores import SessionStore, SlidingWindowRateLimiter
 
 
@@ -200,7 +210,7 @@ def _prepare_chat_request():
         )
 
     model_name = current_app.config.get("ANTHROPIC_MODEL") or MODEL
-    _, active_sessions = _get_stores()
+    active_db, active_sessions = _get_stores()
     request_messages = active_sessions.get_snapshot(
         session_id,
         message,
@@ -215,8 +225,117 @@ def _prepare_chat_request():
         anthropic_client,
         model_name,
         request_messages,
+        active_db,
         active_sessions,
     ), None
+
+
+def _create_draft_record(active_db: SQLiteStore, session_id: str, raw_input):
+    """Validate draft fields and store a hashed-token draft in SQLite."""
+    if not isinstance(raw_input, dict):
+        return None, ("invalid request", 400)
+    cleaned, err_msg = validate_email_fields(
+        raw_input.get("to", ""),
+        raw_input.get("subject", ""),
+        raw_input.get("body", ""),
+    )
+    if err_msg is not None:
+        return None, (err_msg, 400)
+    recipient, subject, body = cleaned
+
+    confirm_token = generate_confirm_token()
+    token_hash = hash_confirm_token(confirm_token)
+    now = time.time()
+    draft = active_db.create_email_draft(
+        session_id=session_id,
+        recipient=recipient,
+        subject=subject,
+        body=body,
+        token_hash=token_hash,
+        expires_at=now + EMAIL_DRAFT_TTL_SECONDS,
+        created_at=now,
+        max_per_session=MAX_EMAIL_DRAFTS_PER_SESSION,
+    )
+    if draft is None:
+        return None, ("too many pending email drafts", 429)
+    return {**draft, "confirm_token": confirm_token}, None
+
+
+def _extract_text(content_blocks) -> str:
+    return "".join(
+        block.text
+        for block in content_blocks
+        if getattr(block, "type", None) == "text"
+    )
+
+
+def _process_tool_calls(active_db: SQLiteStore, session_id: str, content_blocks):
+    """Execute supported draft-only tool calls without exposing confirm_token to the LLM."""
+    tool_blocks = [
+        b for b in content_blocks if getattr(b, "type", None) == "tool_use"
+    ]
+    if not tool_blocks:
+        return None, None, None
+
+    assistant_content = []
+    for block in content_blocks:
+        btype = getattr(block, "type", None)
+        if btype == "text":
+            assistant_content.append({"type": "text", "text": block.text})
+        elif btype == "tool_use":
+            assistant_content.append(
+                {
+                    "type": "tool_use",
+                    "id": block.id,
+                    "name": block.name,
+                    "input": block.input,
+                }
+            )
+
+    tool_results = []
+    prepared_draft = None
+    for block in tool_blocks:
+        if block.name == "prepare_email_draft":
+            draft_with_token, err_info = _create_draft_record(
+                active_db, session_id, block.input
+            )
+            if err_info is not None:
+                tool_results.append(
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": block.id,
+                        "is_error": True,
+                        "content": json.dumps({"status": "error", "error": err_info[0]}),
+                    }
+                )
+            else:
+                prepared_draft = draft_with_token
+                tool_results.append(
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": block.id,
+                        "content": json.dumps(
+                            {
+                                "status": "draft_prepared",
+                                "draft_id": draft_with_token["id"],
+                                "to": draft_with_token["recipient"],
+                                "subject": draft_with_token["subject"],
+                                "note": "Draft awaiting explicit user confirmation in the UI. Never claim it was sent.",
+                            }
+                        ),
+                    }
+                )
+        else:
+            tool_results.append(
+                {
+                    "type": "tool_result",
+                    "tool_use_id": block.id,
+                    "is_error": True,
+                    "content": json.dumps({"status": "error", "error": "unsupported tool"}),
+                }
+            )
+
+    return assistant_content, tool_results, prepared_draft
 
 
 def chat():
@@ -229,24 +348,38 @@ def chat():
         anthropic_client,
         model_name,
         request_messages,
+        active_db,
         active_sessions,
     ) = prepared
 
+    prepared_draft = None
     try:
         response = anthropic_client.messages.create(
             model=model_name,
             max_tokens=MAX_TOKENS,
             system=SYSTEM_PROMPT,
             messages=request_messages,
+            tools=[EMAIL_TOOL_SCHEMA],
         )
-        reply = (
-            "".join(
-                block.text
-                for block in response.content
-                if block.type == "text"
-            ).strip()
-            or "Hmm, not sure what to say."
+        assistant_content, tool_results, prepared_draft = _process_tool_calls(
+            active_db, session_id, response.content
         )
+        if tool_results is not None:
+            followup = anthropic_client.messages.create(
+                model=model_name,
+                max_tokens=MAX_TOKENS,
+                system=SYSTEM_PROMPT,
+                messages=[
+                    *request_messages,
+                    {"role": "assistant", "content": assistant_content},
+                    {"role": "user", "content": tool_results},
+                ],
+            )
+            reply = _extract_text(followup.content).strip() or (
+                "I've prepared an email draft below—review and confirm to send."
+            )
+        else:
+            reply = _extract_text(response.content).strip() or "Hmm, not sure what to say."
     except Exception:
         current_app.logger.exception("Claude API call failed")
         return jsonify(
@@ -264,7 +397,10 @@ def chat():
         max_history=MAX_HISTORY,
         max_sessions=MAX_SESSIONS,
     )
-    return jsonify({"reply": reply})
+    payload = {"reply": reply}
+    if prepared_draft is not None:
+        payload["email_draft"] = prepared_draft
+    return jsonify(payload)
 
 
 def _sse_event(payload: dict) -> str:
@@ -283,23 +419,50 @@ def chat_stream():
         anthropic_client,
         model_name,
         request_messages,
+        active_db,
         active_sessions,
     ) = prepared
     logger = current_app.logger
 
     def generate():
         chunks = []
+        prepared_draft = None
         try:
             with anthropic_client.messages.stream(
                 model=model_name,
                 max_tokens=MAX_TOKENS,
                 system=SYSTEM_PROMPT,
                 messages=request_messages,
+                tools=[EMAIL_TOOL_SCHEMA],
             ) as stream:
                 for text_chunk in stream.text_stream:
                     if text_chunk:
                         chunks.append(text_chunk)
                         yield _sse_event({"type": "delta", "text": text_chunk})
+                get_final = getattr(stream, "get_final_message", None)
+                final_message = get_final() if callable(get_final) else None
+
+            if final_message is not None:
+                assistant_content, tool_results, prepared_draft = _process_tool_calls(
+                    active_db, session_id, final_message.content
+                )
+                if prepared_draft is not None:
+                    yield _sse_event({"type": "email_draft", "draft": prepared_draft})
+                if tool_results is not None:
+                    with anthropic_client.messages.stream(
+                        model=model_name,
+                        max_tokens=MAX_TOKENS,
+                        system=SYSTEM_PROMPT,
+                        messages=[
+                            *request_messages,
+                            {"role": "assistant", "content": assistant_content},
+                            {"role": "user", "content": tool_results},
+                        ],
+                    ) as followup_stream:
+                        for text_chunk in followup_stream.text_stream:
+                            if text_chunk:
+                                chunks.append(text_chunk)
+                                yield _sse_event({"type": "delta", "text": text_chunk})
         except Exception:
             logger.exception("Claude streaming API call failed")
             yield _sse_event(
@@ -425,16 +588,112 @@ def poll_timers():
     return jsonify({"fired": fired})
 
 
+def list_email_drafts():
+    """List pending unconfirmed email drafts scoped to session_id."""
+    session_id, err = _validate_session_id(request.args.get("session_id"))
+    if err is not None:
+        return err
+
+    active_db, _ = _get_stores()
+    return jsonify({"drafts": active_db.list_email_drafts(session_id)})
+
+
+def create_email_draft_endpoint():
+    """Create a pending email draft requiring explicit user confirmation."""
+    limit_response = _enforce_rate_limit()
+    if limit_response is not None:
+        return limit_response
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "invalid request"}), 400
+
+    session_id, err = _validate_session_id(data.get("session_id"))
+    if err is not None:
+        return err
+
+    active_db, _ = _get_stores()
+    draft_with_token, err_info = _create_draft_record(active_db, session_id, data)
+    if err_info is not None:
+        return jsonify({"error": err_info[0]}), err_info[1]
+    return jsonify({"draft": draft_with_token}), 201
+
+
+def confirm_email_draft():
+    """Verify single-use confirmation token and send an approved email draft."""
+    limit_response = _enforce_rate_limit()
+    if limit_response is not None:
+        return limit_response
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "invalid request"}), 400
+
+    session_id, err = _validate_session_id(data.get("session_id"))
+    if err is not None:
+        return err
+
+    draft_id = data.get("draft_id")
+    confirm_token = data.get("confirm_token")
+    if isinstance(draft_id, bool) or not isinstance(draft_id, int) or draft_id <= 0:
+        return jsonify({"error": "invalid draft_id"}), 400
+    if not isinstance(confirm_token, str) or not confirm_token.strip():
+        return jsonify({"error": "invalid confirm_token"}), 400
+
+    active_db, _ = _get_stores()
+    draft, claim_err = active_db.claim_email_draft(
+        session_id=session_id,
+        draft_id=draft_id,
+        token_hash=hash_confirm_token(confirm_token.strip()),
+    )
+    if claim_err is not None:
+        status_map = {
+            "not_found": 404,
+            "already_processed": 409,
+            "expired": 410,
+            "invalid_token": 403,
+        }
+        return jsonify({"error": claim_err}), status_map.get(claim_err, 400)
+
+    sender = current_app.config.get("EMAIL_SENDER") or send_smtp_email
+    try:
+        sender(draft["recipient"], draft["subject"], draft["body"])
+    except EmailNotConfiguredError:
+        active_db.finalize_email_draft(session_id, draft_id, 0)
+        return jsonify({"error": "email_not_configured"}), 503
+    except Exception:
+        current_app.logger.exception("SMTP email delivery failed")
+        active_db.finalize_email_draft(session_id, draft_id, 0)
+        return jsonify({"error": "email_delivery_failed"}), 502
+
+    active_db.finalize_email_draft(session_id, draft_id, 1)
+    return jsonify({"sent": True, "draft_id": draft_id})
+
+
+def delete_email_draft(draft_id: int):
+    """Cancel a pending email draft scoped to session_id."""
+    session_id, err = _validate_session_id(request.args.get("session_id"))
+    if err is not None:
+        return err
+
+    active_db, _ = _get_stores()
+    if not active_db.cancel_email_draft(session_id, draft_id):
+        return jsonify({"error": "draft not found"}), 404
+    return jsonify({"cancelled": True})
+
+
 def create_app(
     anthropic_client=None,
     model: str | None = None,
     db_path: str | None = None,
+    email_sender=None,
 ) -> Flask:
     """Create and configure the Flask application instance."""
     flask_app = Flask(__name__, static_folder="static", static_url_path="")
     flask_app.config["MAX_CONTENT_LENGTH"] = MAX_REQUEST_BYTES
     flask_app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 300
     flask_app.config["ANTHROPIC_CLIENT"] = anthropic_client
+    flask_app.config["EMAIL_SENDER"] = email_sender
     flask_app.config["ANTHROPIC_MODEL"] = (
         model.strip() if isinstance(model, str) and model.strip() else None
     )
@@ -462,6 +721,20 @@ def create_app(
         "/api/timers/<int:timer_id>", view_func=delete_timer, methods=["DELETE"]
     )
     flask_app.add_url_rule("/api/timers/poll", view_func=poll_timers, methods=["POST"])
+    flask_app.add_url_rule(
+        "/api/emails/drafts", view_func=list_email_drafts, methods=["GET"]
+    )
+    flask_app.add_url_rule(
+        "/api/emails/draft", view_func=create_email_draft_endpoint, methods=["POST"]
+    )
+    flask_app.add_url_rule(
+        "/api/emails/confirm", view_func=confirm_email_draft, methods=["POST"]
+    )
+    flask_app.add_url_rule(
+        "/api/emails/drafts/<int:draft_id>",
+        view_func=delete_email_draft,
+        methods=["DELETE"],
+    )
     return flask_app
 
 

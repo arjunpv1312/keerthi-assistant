@@ -1,3 +1,4 @@
+import hmac
 import os
 import sqlite3
 import threading
@@ -63,6 +64,27 @@ class SQLiteStore:
                 """
                 CREATE INDEX IF NOT EXISTS idx_timers_session_status
                 ON timers (session_id, status, due_at)
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS email_drafts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    recipient TEXT NOT NULL,
+                    subject TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    token_hash TEXT NOT NULL,
+                    status INTEGER NOT NULL DEFAULT 0 CHECK (status IN (0, 1, 2, 3)),
+                    expires_at REAL NOT NULL,
+                    created_at REAL NOT NULL
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_email_drafts_session_status
+                ON email_drafts (session_id, status, expires_at)
                 """
             )
             self._conn.commit()
@@ -241,12 +263,140 @@ class SQLiteStore:
                     )
         return [dict(row) for row in rows]
 
+    def create_email_draft(
+        self,
+        session_id: str,
+        recipient: str,
+        subject: str,
+        body: str,
+        token_hash: str,
+        expires_at: float,
+        created_at: float | None = None,
+        max_per_session: int = 10,
+    ) -> dict | None:
+        """Create a pending email draft scoped to session_id; return None if quota reached."""
+        ts = time.time() if created_at is None else created_at
+        with self._lock:
+            with self._conn:
+                pending_count = self._conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM email_drafts
+                    WHERE session_id = ? AND status = 0 AND expires_at >= ?
+                    """,
+                    (session_id, ts),
+                ).fetchone()["cnt"]
+                if pending_count >= max_per_session:
+                    return None
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO email_drafts (
+                        session_id, recipient, subject, body, token_hash, status, expires_at, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, 0, ?, ?)
+                    """,
+                    (session_id, recipient, subject, body, token_hash, expires_at, ts),
+                )
+                draft_id = cur.lastrowid
+        return {
+            "id": draft_id,
+            "recipient": recipient,
+            "subject": subject,
+            "body": body,
+            "status": 0,
+            "expires_at": expires_at,
+            "created_at": ts,
+        }
+
+    def list_email_drafts(
+        self, session_id: str, now: float | None = None, limit: int = 20
+    ) -> list[dict]:
+        """List active unconfirmed email drafts for session_id (never exposes token_hash)."""
+        current = time.time() if now is None else now
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, recipient, subject, body, status, expires_at, created_at
+                FROM email_drafts
+                WHERE session_id = ? AND status = 0 AND expires_at >= ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (session_id, current, limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def claim_email_draft(
+        self,
+        session_id: str,
+        draft_id: int,
+        token_hash: str,
+        now: float | None = None,
+    ) -> tuple[dict | None, str | None]:
+        """Verify token & ownership and atomically mark draft as sending (status=3)."""
+        current = time.time() if now is None else now
+        with self._lock:
+            with self._conn:
+                row = self._conn.execute(
+                    """
+                    SELECT id, recipient, subject, body, token_hash, status, expires_at, created_at
+                    FROM email_drafts
+                    WHERE id = ? AND session_id = ?
+                    """,
+                    (draft_id, session_id),
+                ).fetchone()
+                if row is None:
+                    return None, "not_found"
+                if row["status"] != 0:
+                    return None, "already_processed"
+                if row["expires_at"] < current:
+                    return None, "expired"
+                if not hmac.compare_digest(row["token_hash"], token_hash):
+                    return None, "invalid_token"
+                self._conn.execute(
+                    "UPDATE email_drafts SET status = 3 WHERE id = ? AND session_id = ? AND status = 0",
+                    (draft_id, session_id),
+                )
+        return (
+            {
+                "id": row["id"],
+                "recipient": row["recipient"],
+                "subject": row["subject"],
+                "body": row["body"],
+                "expires_at": row["expires_at"],
+                "created_at": row["created_at"],
+            },
+            None,
+        )
+
+    def finalize_email_draft(
+        self, session_id: str, draft_id: int, status: int
+    ) -> None:
+        """Update email draft status after send attempt (1=sent, 0=reverted)."""
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    "UPDATE email_drafts SET status = ? WHERE id = ? AND session_id = ?",
+                    (status, draft_id, session_id),
+                )
+
+    def cancel_email_draft(self, session_id: str, draft_id: int) -> bool:
+        """Cancel a pending email draft scoped to session_id."""
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute(
+                    "UPDATE email_drafts SET status = 2 WHERE id = ? AND session_id = ? AND status = 0",
+                    (draft_id, session_id),
+                )
+                return cur.rowcount > 0
+
     def clear_all(self) -> None:
-        """Remove all messages and timers (intended for tests)."""
+        """Remove all messages, timers, and email drafts (intended for tests)."""
         with self._lock:
             with self._conn:
                 self._conn.execute("DELETE FROM messages")
                 self._conn.execute("DELETE FROM timers")
+                self._conn.execute("DELETE FROM email_drafts")
 
     def close(self) -> None:
         """Close the SQLite connection."""
