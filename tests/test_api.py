@@ -723,7 +723,11 @@ def test_api_error_handlers_return_sanitized_json(tmp_path, monkeypatch):
     err_app.config["PROPAGATE_EXCEPTIONS"] = False
     client = err_app.test_client()
 
-    res_405 = client.get("/api/chat")
+    res_404 = client.get("/api/does-not-exist")
+    assert res_404.status_code == 404
+    assert res_404.get_json() == {"error": "not found"}
+
+    res_405 = client.delete("/api/chat")
     assert res_405.status_code == 405
     assert res_405.get_json() == {"error": "method not allowed"}
 

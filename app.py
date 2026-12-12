@@ -123,6 +123,13 @@ def _request_too_large(_error):
     return jsonify({"error": "request too large"}), 413
 
 
+def _not_found(_error):
+    """Return JSON error for unknown API endpoints."""
+    if request.path.startswith("/api/"):
+        return jsonify({"error": "not found"}), 404
+    return "Not Found", 404
+
+
 def _method_not_allowed(_error):
     """Return JSON error for unsupported HTTP methods on API routes."""
     if request.path.startswith("/api/"):
@@ -730,6 +737,7 @@ def create_app(
         )
 
     flask_app.after_request(_add_security_headers)
+    flask_app.register_error_handler(404, _not_found)
     flask_app.register_error_handler(405, _method_not_allowed)
     flask_app.register_error_handler(413, _request_too_large)
     flask_app.register_error_handler(500, _internal_server_error)
