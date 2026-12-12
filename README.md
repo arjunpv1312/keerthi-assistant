@@ -24,6 +24,12 @@ Set `ANTHROPIC_API_KEY` in `.env`, then open http://127.0.0.1:5000 in Chrome or 
 | `FLASK_DEBUG` | `false` | Set `true` only for local development |
 | `HOST` | `127.0.0.1` | Bind address |
 | `PORT` | `5000` | Listen port (`1`–`65535`) |
+| `SMTP_HOST` | *(empty)* | Optional SMTP server hostname for confirmed emails |
+| `SMTP_PORT` | `587` | SMTP server port |
+| `SMTP_USER` | *(empty)* | SMTP username |
+| `SMTP_PASSWORD` | *(empty)* | SMTP password |
+| `SMTP_FROM` | `SMTP_USER` | Sender email address |
+| `SMTP_USE_TLS` | `true` | Enable STARTTLS for SMTP |
 
 ## Running Tests
 
@@ -36,7 +42,8 @@ node --check static/app.js
 ## What Works Now
 
 - Streaming chat via `POST /api/chat/stream` (SSE) and JSON chat via `POST /api/chat` with `session_id` validation, 32 KB request cap, per-IP rate limiting (30 req/min), and HTTP security headers
-- Persistent SQLite storage (`db.py`) for conversation turns (`GET /api/messages`) and session-scoped timers (`GET/POST /api/timers`, `DELETE /api/timers/<id>`, `POST /api/timers/poll`) with a 15-second background `TimerWatcher`
+- Persistent SQLite storage (`db.py`) for conversation turns (`GET /api/messages`), session-scoped timers (`GET/POST /api/timers`, `DELETE /api/timers/<id>`, `POST /api/timers/poll`), and confirmed email drafts (`GET /api/emails/drafts`, `POST /api/emails/draft`, `POST /api/emails/confirm`, `DELETE /api/emails/drafts/<id>`)
+- Draft-only `prepare_email_draft` AI tool with single-use SHA-256-hashed confirmation tokens (`email_service.py`); emails are never sent without explicit user confirmation in the UI
 - Thread-safe, LRU- and TTL-bounded in-memory session cache (`stores.py`) hydrated from SQLite across restarts
 - Browser voice input (click-to-toggle) and speech output across English, Malayalam, Tamil, and Hindi
 - Accessible WCAG AA UI with keyboard navigation and mobile `100dvh` layout
@@ -46,8 +53,5 @@ node --check static/app.js
 
 - Browser support determines whether voice recognition and synthesis work.
 - Voice languages must be selected manually.
+- Email sending requires configuring `SMTP_HOST`, `SMTP_USER`, and `SMTP_PASSWORD` in `.env` (returns `503` otherwise).
 - Designed for local/single-instance use; no user authentication is built in.
-
-## Next Steps
-
-- Add an email tool with explicit server-side confirmation tokens before sending

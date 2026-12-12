@@ -17,6 +17,7 @@
       </div>
       <div class="topbar-actions">
         <button type="button" class="new-chat-btn" id="timersToggleBtn" aria-expanded="false" aria-controls="timersPanel">⏰ Timers</button>
+        <button type="button" class="new-chat-btn" id="emailToggleBtn" aria-expanded="false" aria-controls="emailPanel">✉️ Email</button>
         <button type="button" class="new-chat-btn" id="newChatBtn">New chat</button>
         <button type="button" class="lang-btn" id="langBtn" title="Switch language" aria-label="Switch voice language, current: EN">EN</button>
       </div>
@@ -29,6 +30,14 @@
         <button type="submit" class="timer-add-btn" id="timerAddBtn">Set</button>
       </form>
       <ul class="timer-list" id="timerList" aria-label="Pending timers"></ul>
+    </section>
+    <section class="timers-panel" id="emailPanel" hidden aria-label="Prepare email draft">
+      <form class="email-form" id="emailForm">
+        <input type="email" id="emailTo" placeholder="Recipient (to@example.com)" aria-label="Recipient email" maxlength="254" required>
+        <input type="text" id="emailSubject" placeholder="Subject" aria-label="Email subject" maxlength="200" required>
+        <textarea id="emailBody" rows="3" placeholder="Message body..." aria-label="Email body" maxlength="4000" required></textarea>
+        <button type="submit" class="timer-add-btn" id="emailDraftBtn">Prepare Draft</button>
+      </form>
     </section>
     <main class="chat" id="chat" role="log" aria-live="polite" aria-label="Chat messages">
       <div class="msg msg-system">

@@ -12,6 +12,12 @@ const timerForm = document.getElementById("timerForm");
 const timerLabelInput = document.getElementById("timerLabel");
 const timerMinutesInput = document.getElementById("timerMinutes");
 const timerListEl = document.getElementById("timerList");
+const emailToggleBtn = document.getElementById("emailToggleBtn");
+const emailPanel = document.getElementById("emailPanel");
+const emailForm = document.getElementById("emailForm");
+const emailToInput = document.getElementById("emailTo");
+const emailSubjectInput = document.getElementById("emailSubject");
+const emailBodyInput = document.getElementById("emailBody");
 
 const SESSION_STORAGE_KEY = "keerthi_session_id";
 const TIMER_POLL_INTERVAL_MS = 15000;
@@ -176,12 +182,15 @@ async function sendMessage(text) {
       let streamedText = "";
       let streamReply = "";
       let streamError = "";
+      let pendingDraft = null;
 
       await readChatStream(res, (evt) => {
         if (evt.type === "delta" && typeof evt.text === "string") {
           streamedText += evt.text;
           typingBubble.textContent = streamedText;
           chatEl.scrollTop = chatEl.scrollHeight;
+        } else if (evt.type === "email_draft" && evt.draft) {
+          pendingDraft = evt.draft;
         } else if (evt.type === "done") {
           streamReply = evt.reply || streamedText;
         } else if (evt.type === "error") {
@@ -199,6 +208,9 @@ async function sendMessage(text) {
       if (finalReply) {
         typingBubble.textContent = finalReply;
         hasFinalized = true;
+        if (pendingDraft) {
+          renderEmailConfirmationCard(pendingDraft);
+        }
         speak(finalReply);
       } else {
         typingBubble.textContent = "Oops, received an empty response. Try again?";
@@ -211,6 +223,9 @@ async function sendMessage(text) {
     if (data && data.reply) {
       typingBubble.textContent = data.reply;
       hasFinalized = true;
+      if (data.email_draft) {
+        renderEmailConfirmationCard(data.email_draft);
+      }
       speak(data.reply);
     } else {
       typingBubble.textContent = "Oops, received an empty response. Try again?";
@@ -468,8 +483,150 @@ timersToggleBtn.addEventListener("click", () => {
   timersPanel.hidden = isOpen;
   timersToggleBtn.setAttribute("aria-expanded", isOpen ? "false" : "true");
   if (!isOpen) {
+    emailPanel.hidden = true;
+    emailToggleBtn.setAttribute("aria-expanded", "false");
     loadTimers();
     timerLabelInput.focus();
+  }
+});
+
+emailToggleBtn.addEventListener("click", () => {
+  const isOpen = !emailPanel.hidden;
+  emailPanel.hidden = isOpen;
+  emailToggleBtn.setAttribute("aria-expanded", isOpen ? "false" : "true");
+  if (!isOpen) {
+    timersPanel.hidden = true;
+    timersToggleBtn.setAttribute("aria-expanded", "false");
+    emailToInput.focus();
+  }
+});
+
+function renderEmailConfirmationCard(draft) {
+  const card = document.createElement("div");
+  card.className = "email-confirm-card";
+
+  const title = document.createElement("strong");
+  title.textContent = "Confirm Email Before Sending";
+
+  const toLine = document.createElement("div");
+  toLine.className = "email-confirm-meta";
+  toLine.textContent = `To: ${draft.recipient}`;
+
+  const subjectLine = document.createElement("div");
+  subjectLine.className = "email-confirm-meta";
+  subjectLine.textContent = `Subject: ${draft.subject}`;
+
+  const bodyEl = document.createElement("div");
+  bodyEl.className = "email-confirm-body";
+  bodyEl.textContent = draft.body;
+
+  const stateEl = document.createElement("div");
+  stateEl.className = "email-confirm-meta";
+
+  const actions = document.createElement("div");
+  actions.className = "email-confirm-actions";
+
+  const confirmBtn = document.createElement("button");
+  confirmBtn.type = "button";
+  confirmBtn.className = "confirm-send-btn";
+  confirmBtn.textContent = "Confirm & Send";
+
+  const cancelBtn = document.createElement("button");
+  cancelBtn.type = "button";
+  cancelBtn.className = "confirm-cancel-btn";
+  cancelBtn.textContent = "Cancel";
+
+  confirmBtn.addEventListener("click", async () => {
+    confirmBtn.disabled = true;
+    cancelBtn.disabled = true;
+    stateEl.textContent = "Sending…";
+    try {
+      const res = await fetch("/api/emails/confirm", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          session_id: sessionId,
+          draft_id: draft.id,
+          confirm_token: draft.confirm_token,
+        }),
+      });
+      const data = await parseJsonSafe(res);
+      if (!res.ok) {
+        stateEl.textContent =
+          data && data.error === "email_not_configured"
+            ? "SMTP credentials are not configured on the server."
+            : (data && data.error) || "Could not send email.";
+        if (res.status === 503 || res.status === 502) {
+          confirmBtn.disabled = false;
+          cancelBtn.disabled = false;
+        }
+        return;
+      }
+      stateEl.textContent = "✅ Email sent.";
+      actions.remove();
+    } catch (_err) {
+      stateEl.textContent = "Network error while sending email.";
+      confirmBtn.disabled = false;
+      cancelBtn.disabled = false;
+    }
+  });
+
+  cancelBtn.addEventListener("click", async () => {
+    confirmBtn.disabled = true;
+    cancelBtn.disabled = true;
+    try {
+      await fetch(
+        `/api/emails/drafts/${encodeURIComponent(draft.id)}?session_id=${encodeURIComponent(sessionId)}`,
+        { method: "DELETE" },
+      );
+    } catch (_err) {
+      // Mark cancelled locally even if network fails
+    }
+    stateEl.textContent = "Cancelled.";
+    actions.remove();
+  });
+
+  actions.appendChild(confirmBtn);
+  actions.appendChild(cancelBtn);
+  card.appendChild(title);
+  card.appendChild(toLine);
+  card.appendChild(subjectLine);
+  card.appendChild(bodyEl);
+  card.appendChild(stateEl);
+  card.appendChild(actions);
+  chatEl.appendChild(card);
+  chatEl.scrollTop = chatEl.scrollHeight;
+}
+
+emailForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const to = emailToInput.value.trim();
+  const subject = emailSubjectInput.value.trim();
+  const body = emailBodyInput.value.trim();
+  if (!to || !subject || !body) return;
+
+  try {
+    const res = await fetch("/api/emails/draft", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: sessionId, to, subject, body }),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok) {
+      statusEl.textContent = (data && data.error) || "Could not prepare draft";
+      return;
+    }
+    emailToInput.value = "";
+    emailSubjectInput.value = "";
+    emailBodyInput.value = "";
+    emailPanel.hidden = true;
+    emailToggleBtn.setAttribute("aria-expanded", "false");
+    statusEl.textContent = "Email draft ready for confirmation";
+    if (data && data.draft) {
+      renderEmailConfirmationCard(data.draft);
+    }
+  } catch (_err) {
+    statusEl.textContent = "Could not prepare draft";
   }
 });
 

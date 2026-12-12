@@ -552,3 +552,167 @@ def test_timers_crud_session_isolation_and_watcher_polling(tmp_path):
     assert del_res.status_code == 200
     assert del_res.get_json() == {"deleted": True}
     db.close()
+
+
+def test_email_draft_validation_and_header_injection_rejected(tmp_path):
+    email_app = app_module.create_app(db_path=str(tmp_path / "email_val.db"))
+    client = email_app.test_client()
+
+    for bad_payload in [
+        {"session_id": "e1", "to": "not-an-email", "subject": "Hi", "body": "Hello"},
+        {"session_id": "e1", "to": "a@b.com\r\nBcc: evil@x.com", "subject": "Hi", "body": "Hello"},
+        {"session_id": "e1", "to": "a@b.com", "subject": "Hi\nBcc: evil@x.com", "body": "Hello"},
+        {"session_id": "e1", "to": "a@b.com", "subject": "   ", "body": "Hello"},
+        {"session_id": "e1", "to": "a@b.com", "subject": "Hi", "body": ""},
+    ]:
+        res = client.post("/api/emails/draft", json=bad_payload)
+        assert res.status_code == 400
+
+    email_app.config["DB_STORE"].close()
+
+
+def test_email_confirmation_token_flow_and_security(tmp_path, monkeypatch):
+    db_file = str(tmp_path / "email_flow.db")
+    for key in ("SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD", "SMTP_FROM"):
+        monkeypatch.delenv(key, raising=False)
+
+    # 1. Without SMTP config, confirm returns 503 and preserves pending draft
+    unconfigured_app = app_module.create_app(db_path=db_file)
+    unconf_client = unconfigured_app.test_client()
+    draft_res = unconf_client.post(
+        "/api/emails/draft",
+        json={
+            "session_id": "e-owner",
+            "to": "friend@example.com",
+            "subject": "Lunch",
+            "body": "Meet at 1pm?",
+        },
+    )
+    assert draft_res.status_code == 201
+    draft = draft_res.get_json()["draft"]
+    token = draft["confirm_token"]
+
+    # Listing drafts must never expose confirm_token or token_hash
+    listed = unconf_client.get("/api/emails/drafts?session_id=e-owner").get_json()["drafts"]
+    assert len(listed) == 1
+    assert "confirm_token" not in listed[0]
+    assert "token_hash" not in listed[0]
+
+    # Wrong session_id (IDOR) -> 404, wrong token -> 403
+    assert (
+        unconf_client.post(
+            "/api/emails/confirm",
+            json={"session_id": "other-user", "draft_id": draft["id"], "confirm_token": token},
+        ).status_code
+        == 404
+    )
+    assert (
+        unconf_client.post(
+            "/api/emails/confirm",
+            json={"session_id": "e-owner", "draft_id": draft["id"], "confirm_token": "wrong-token"},
+        ).status_code
+        == 403
+    )
+
+    # Unconfigured SMTP -> 503
+    unconf_confirm = unconf_client.post(
+        "/api/emails/confirm",
+        json={"session_id": "e-owner", "draft_id": draft["id"], "confirm_token": token},
+    )
+    assert unconf_confirm.status_code == 503
+    assert unconf_confirm.get_json()["error"] == "email_not_configured"
+    unconfigured_app.config["DB_STORE"].close()
+
+    # 2. With injected email_sender, single-use confirmation sends once and rejects replay
+    sent_messages = []
+    sender_app = app_module.create_app(
+        db_path=db_file,
+        email_sender=lambda to, subj, body: sent_messages.append((to, subj, body)),
+    )
+    sender_client = sender_app.test_client()
+    confirm_ok = sender_client.post(
+        "/api/emails/confirm",
+        json={"session_id": "e-owner", "draft_id": draft["id"], "confirm_token": token},
+    )
+    assert confirm_ok.status_code == 200
+    assert confirm_ok.get_json() == {"sent": True, "draft_id": draft["id"]}
+    assert sent_messages == [("friend@example.com", "Lunch", "Meet at 1pm?")]
+
+    # Replay attempt fails with 409 already_processed
+    replay = sender_client.post(
+        "/api/emails/confirm",
+        json={"session_id": "e-owner", "draft_id": draft["id"], "confirm_token": token},
+    )
+    assert replay.status_code == 409
+    assert replay.get_json()["error"] == "already_processed"
+    sender_app.config["DB_STORE"].close()
+
+
+def test_chat_prepare_email_draft_tool_requires_confirmation(tmp_path):
+    sent_messages = []
+    api_calls = []
+
+    def fake_create(**kwargs):
+        api_calls.append(kwargs)
+        if len(api_calls) == 1:
+            return SimpleNamespace(
+                content=[
+                    SimpleNamespace(
+                        type="tool_use",
+                        id="toolu_1",
+                        name="prepare_email_draft",
+                        input={
+                            "to": "prof@example.com",
+                            "subject": "Project update",
+                            "body": "Submitted the report.",
+                        },
+                    )
+                ]
+            )
+        return SimpleNamespace(
+            content=[
+                SimpleNamespace(
+                    type="text",
+                    text="I prepared your email draft—confirm below to send it.",
+                )
+            ]
+        )
+
+    fake_client = SimpleNamespace(messages=SimpleNamespace(create=fake_create))
+    tool_app = app_module.create_app(
+        anthropic_client=fake_client,
+        db_path=str(tmp_path / "email_tool.db"),
+        email_sender=lambda to, subj, body: sent_messages.append((to, subj, body)),
+    )
+    client = tool_app.test_client()
+
+    chat_res = client.post(
+        "/api/chat",
+        json={
+            "message": "Draft an email to prof@example.com about project update",
+            "session_id": "tool-sess",
+        },
+    )
+    assert chat_res.status_code == 200
+    data = chat_res.get_json()
+    assert data["reply"] == "I prepared your email draft—confirm below to send it."
+    assert data["email_draft"]["recipient"] == "prof@example.com"
+    confirm_token = data["email_draft"]["confirm_token"]
+
+    # Crucial security check: email was NOT sent automatically, and Claude never saw confirm_token
+    assert sent_messages == []
+    tool_result_msg = api_calls[1]["messages"][-1]["content"][0]["content"]
+    assert confirm_token not in tool_result_msg
+
+    # Explicit user confirmation sends it
+    confirm_res = client.post(
+        "/api/emails/confirm",
+        json={
+            "session_id": "tool-sess",
+            "draft_id": data["email_draft"]["id"],
+            "confirm_token": confirm_token,
+        },
+    )
+    assert confirm_res.status_code == 200
+    assert sent_messages == [("prof@example.com", "Project update", "Submitted the report.")]
+    tool_app.config["DB_STORE"].close()
