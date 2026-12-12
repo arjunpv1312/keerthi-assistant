@@ -1048,3 +1048,63 @@ def test_proxy_fix_opt_in_respects_x_forwarded_for_only_when_enabled(monkeypatch
         ).status_code
         == 200
     )
+
+
+def test_chat_single_draft_per_turn_enforced_and_create_timer_tool(tmp_path):
+    calls = []
+
+    def fake_create(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            return SimpleNamespace(
+                content=[
+                    SimpleNamespace(
+                        type="tool_use",
+                        id="d1",
+                        name="prepare_email_draft",
+                        input={"to": "first@example.com", "subject": "One", "body": "Body 1"},
+                    ),
+                    SimpleNamespace(
+                        type="tool_use",
+                        id="d2",
+                        name="prepare_email_draft",
+                        input={"to": "second@example.com", "subject": "Two", "body": "Body 2"},
+                    ),
+                    SimpleNamespace(
+                        type="tool_use",
+                        id="t1",
+                        name="create_timer",
+                        input={"label": "Stretch", "delay_seconds": 300},
+                    ),
+                ]
+            )
+        return SimpleNamespace(
+            content=[SimpleNamespace(type="text", text="Drafted first email and set timer.")]
+        )
+
+    tool_app = app_module.create_app(
+        anthropic_client=SimpleNamespace(messages=SimpleNamespace(create=fake_create)),
+        db_path=str(tmp_path / "tools.db"),
+    )
+    client = tool_app.test_client()
+
+    res = client.post(
+        "/api/chat",
+        json={"message": "draft email and set timer", "session_id": "multi-tool"},
+    )
+    assert res.status_code == 200
+    data = res.get_json()
+    assert data["email_draft"]["recipient"] == "first@example.com"
+    assert len(data["timers"]) == 1
+    assert data["timers"][0]["label"] == "Stretch"
+
+    # Only 1 draft stored in SQLite; 2nd prepare_email_draft received an error tool_result
+    drafts = client.get("/api/emails/drafts?session_id=multi-tool").get_json()["drafts"]
+    assert len(drafts) == 1
+    tool_results = calls[1]["messages"][-1]["content"]
+    assert tool_results[1]["is_error"] is True
+    assert "only one email draft per turn" in tool_results[1]["content"]
+
+    timers = client.get("/api/timers?session_id=multi-tool").get_json()["timers"]
+    assert [t["label"] for t in timers] == ["Stretch"]
+    tool_app.config["DB_STORE"].close()

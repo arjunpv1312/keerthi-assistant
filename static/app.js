@@ -183,6 +183,7 @@ async function sendMessage(text) {
       let streamReply = "";
       let streamError = "";
       let pendingDraft = null;
+      let timerCreated = false;
 
       await readChatStream(res, (evt) => {
         if (evt.type === "delta" && typeof evt.text === "string") {
@@ -191,6 +192,8 @@ async function sendMessage(text) {
           chatEl.scrollTop = chatEl.scrollHeight;
         } else if (evt.type === "email_draft" && evt.draft) {
           pendingDraft = evt.draft;
+        } else if (evt.type === "timer_created") {
+          timerCreated = true;
         } else if (evt.type === "done") {
           streamReply = evt.reply || streamedText;
         } else if (evt.type === "error") {
@@ -211,6 +214,9 @@ async function sendMessage(text) {
         if (pendingDraft) {
           renderEmailConfirmationCard(pendingDraft);
         }
+        if (timerCreated) {
+          loadTimers();
+        }
         speak(finalReply);
       } else {
         typingBubble.textContent = "Oops, received an empty response. Try again?";
@@ -225,6 +231,9 @@ async function sendMessage(text) {
       hasFinalized = true;
       if (data.email_draft) {
         renderEmailConfirmationCard(data.email_draft);
+      }
+      if (Array.isArray(data.timers) && data.timers.length) {
+        loadTimers();
       }
       speak(data.reply);
     } else {

@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import threading
 import time
@@ -22,6 +23,7 @@ from config import (
     MAX_TIMER_LABEL_CHARS,
     MAX_TIMERS_PER_SESSION,
     MAX_TOKENS,
+    MAX_TOOL_TIMERS_PER_TURN,
     MODEL,
     RATE_LIMIT_MAX_REQUESTS,
     RATE_LIMIT_WINDOW_SECONDS,
@@ -278,6 +280,70 @@ def _prepare_chat_request():
     ), None
 
 
+TIMER_TOOL_SCHEMA = {
+    "name": "create_timer",
+    "description": (
+        "Set a reminder timer for the user in seconds (1 to 86400). "
+        "Convert minutes or hours into seconds."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "label": {"type": "string", "description": "Short reminder label."},
+            "delay_seconds": {
+                "type": "number",
+                "description": "Seconds until the timer fires (1 to 86400).",
+            },
+        },
+        "required": ["label", "delay_seconds"],
+        "additionalProperties": False,
+    },
+}
+CHAT_TOOLS = [EMAIL_TOOL_SCHEMA, TIMER_TOOL_SCHEMA]
+
+
+def _create_timer_record(active_db: SQLiteStore, session_id: str, raw_input):
+    """Validate timer fields and create a pending timer scoped to session_id."""
+    if not isinstance(raw_input, dict):
+        return None, ("invalid request", 400)
+
+    raw_label = raw_input.get("label", "")
+    if not isinstance(raw_label, str):
+        return None, ("label must be a string", 400)
+    label = raw_label.strip()
+    if not label:
+        return None, ("empty label", 400)
+    if len(label) > MAX_TIMER_LABEL_CHARS:
+        return None, ("label too long", 400)
+
+    delay = raw_input.get("delay_seconds")
+    if (
+        isinstance(delay, bool)
+        or not isinstance(delay, (int, float))
+        or not math.isfinite(delay)
+        or delay <= 0
+        or delay > MAX_TIMER_DELAY_SECONDS
+    ):
+        return None, (
+            "invalid delay_seconds"
+            if isinstance(delay, bool) or not isinstance(delay, (int, float))
+            else "delay_seconds out of range",
+            400,
+        )
+
+    now = time.time()
+    timer = active_db.create_timer(
+        session_id=session_id,
+        label=label,
+        due_at=now + float(delay),
+        created_at=now,
+        max_per_session=MAX_TIMERS_PER_SESSION,
+    )
+    if timer is None:
+        return None, ("too many pending timers", 429)
+    return timer, None
+
+
 def _create_draft_record(active_db: SQLiteStore, session_id: str, raw_input):
     """Validate draft fields and store a hashed-token draft in SQLite."""
     if not isinstance(raw_input, dict):
@@ -317,13 +383,22 @@ def _extract_text(content_blocks) -> str:
     )
 
 
+def _tool_error_result(tool_use_id: str, message: str) -> dict:
+    return {
+        "type": "tool_result",
+        "tool_use_id": tool_use_id,
+        "is_error": True,
+        "content": json.dumps({"status": "error", "error": message}),
+    }
+
+
 def _process_tool_calls(active_db: SQLiteStore, session_id: str, content_blocks):
-    """Execute supported draft-only tool calls without exposing confirm_token to the LLM."""
+    """Execute bounded tool calls without exposing confirm_token to the LLM."""
     tool_blocks = [
         b for b in content_blocks if getattr(b, "type", None) == "tool_use"
     ]
     if not tool_blocks:
-        return None, None, None
+        return None, None, None, []
 
     assistant_content = []
     for block in content_blocks:
@@ -342,20 +417,19 @@ def _process_tool_calls(active_db: SQLiteStore, session_id: str, content_blocks)
 
     tool_results = []
     prepared_draft = None
+    created_timers = []
     for block in tool_blocks:
         if block.name == "prepare_email_draft":
+            if prepared_draft is not None:
+                tool_results.append(
+                    _tool_error_result(block.id, "only one email draft per turn is allowed")
+                )
+                continue
             draft_with_token, err_info = _create_draft_record(
                 active_db, session_id, block.input
             )
             if err_info is not None:
-                tool_results.append(
-                    {
-                        "type": "tool_result",
-                        "tool_use_id": block.id,
-                        "is_error": True,
-                        "content": json.dumps({"status": "error", "error": err_info[0]}),
-                    }
-                )
+                tool_results.append(_tool_error_result(block.id, err_info[0]))
             else:
                 prepared_draft = draft_with_token
                 tool_results.append(
@@ -373,17 +447,35 @@ def _process_tool_calls(active_db: SQLiteStore, session_id: str, content_blocks)
                         ),
                     }
                 )
+        elif block.name == "create_timer":
+            if len(created_timers) >= MAX_TOOL_TIMERS_PER_TURN:
+                tool_results.append(
+                    _tool_error_result(block.id, "too many timers created in one turn")
+                )
+                continue
+            timer, err_info = _create_timer_record(active_db, session_id, block.input)
+            if err_info is not None:
+                tool_results.append(_tool_error_result(block.id, err_info[0]))
+            else:
+                created_timers.append(timer)
+                tool_results.append(
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": block.id,
+                        "content": json.dumps(
+                            {
+                                "status": "timer_created",
+                                "timer_id": timer["id"],
+                                "label": timer["label"],
+                                "due_at": timer["due_at"],
+                            }
+                        ),
+                    }
+                )
         else:
-            tool_results.append(
-                {
-                    "type": "tool_result",
-                    "tool_use_id": block.id,
-                    "is_error": True,
-                    "content": json.dumps({"status": "error", "error": "unsupported tool"}),
-                }
-            )
+            tool_results.append(_tool_error_result(block.id, "unsupported tool"))
 
-    return assistant_content, tool_results, prepared_draft
+    return assistant_content, tool_results, prepared_draft, created_timers
 
 
 def chat():
@@ -401,15 +493,16 @@ def chat():
     ) = prepared
 
     prepared_draft = None
+    created_timers = []
     try:
         response = anthropic_client.messages.create(
             model=model_name,
             max_tokens=MAX_TOKENS,
             system=SYSTEM_PROMPT,
             messages=request_messages,
-            tools=[EMAIL_TOOL_SCHEMA],
+            tools=CHAT_TOOLS,
         )
-        assistant_content, tool_results, prepared_draft = _process_tool_calls(
+        assistant_content, tool_results, prepared_draft, created_timers = _process_tool_calls(
             active_db, session_id, response.content
         )
         if tool_results is not None:
@@ -424,7 +517,7 @@ def chat():
                 ],
             )
             reply = _extract_text(followup.content).strip() or (
-                "I've prepared an email draft below—review and confirm to send."
+                "Done! Check below for the details."
             )
         else:
             reply = _extract_text(response.content).strip() or "Hmm, not sure what to say."
@@ -448,6 +541,8 @@ def chat():
     payload = {"reply": reply}
     if prepared_draft is not None:
         payload["email_draft"] = prepared_draft
+    if created_timers:
+        payload["timers"] = created_timers
     return jsonify(payload)
 
 
@@ -474,14 +569,13 @@ def chat_stream():
 
     def generate():
         chunks = []
-        prepared_draft = None
         try:
             with anthropic_client.messages.stream(
                 model=model_name,
                 max_tokens=MAX_TOKENS,
                 system=SYSTEM_PROMPT,
                 messages=request_messages,
-                tools=[EMAIL_TOOL_SCHEMA],
+                tools=CHAT_TOOLS,
             ) as stream:
                 for text_chunk in stream.text_stream:
                     if text_chunk:
@@ -491,11 +585,16 @@ def chat_stream():
                 final_message = get_final() if callable(get_final) else None
 
             if final_message is not None:
-                assistant_content, tool_results, prepared_draft = _process_tool_calls(
-                    active_db, session_id, final_message.content
-                )
+                (
+                    assistant_content,
+                    tool_results,
+                    prepared_draft,
+                    created_timers,
+                ) = _process_tool_calls(active_db, session_id, final_message.content)
                 if prepared_draft is not None:
                     yield _sse_event({"type": "email_draft", "draft": prepared_draft})
+                for timer in created_timers:
+                    yield _sse_event({"type": "timer_created", "timer": timer})
                 if tool_results is not None:
                     need_space = bool(
                         chunks and not chunks[-1].endswith((" ", "\n", "\t"))
@@ -517,6 +616,9 @@ def chat_stream():
                                 need_space = False
                                 chunks.append(text_chunk)
                                 yield _sse_event({"type": "delta", "text": text_chunk})
+        except GeneratorExit:
+            logger.debug("SSE client disconnected before stream completion")
+            return
         except Exception:
             logger.exception("Claude streaming API call failed")
             yield _sse_event(
@@ -594,32 +696,10 @@ def create_timer():
     if err is not None:
         return err
 
-    raw_label = data.get("label", "")
-    if not isinstance(raw_label, str):
-        return jsonify({"error": "label must be a string"}), 400
-    label = raw_label.strip()
-    if not label:
-        return jsonify({"error": "empty label"}), 400
-    if len(label) > MAX_TIMER_LABEL_CHARS:
-        return jsonify({"error": "label too long"}), 400
-
-    delay = data.get("delay_seconds")
-    if isinstance(delay, bool) or not isinstance(delay, (int, float)):
-        return jsonify({"error": "invalid delay_seconds"}), 400
-    if delay <= 0 or delay > MAX_TIMER_DELAY_SECONDS:
-        return jsonify({"error": "delay_seconds out of range"}), 400
-
-    now = time.time()
     active_db, _ = _get_stores()
-    timer = active_db.create_timer(
-        session_id=session_id,
-        label=label,
-        due_at=now + float(delay),
-        created_at=now,
-        max_per_session=MAX_TIMERS_PER_SESSION,
-    )
-    if timer is None:
-        return jsonify({"error": "too many pending timers"}), 429
+    timer, err_info = _create_timer_record(active_db, session_id, data)
+    if err_info is not None:
+        return jsonify({"error": err_info[0]}), err_info[1]
     return jsonify({"timer": timer}), 201
 
 
