@@ -372,6 +372,7 @@ function closePanels() {
   timersToggleBtn.setAttribute("aria-expanded", "false");
   emailPanel.hidden = true;
   emailToggleBtn.setAttribute("aria-expanded", "false");
+  syncTimerSchedulers();
 }
 
 newChatBtn.addEventListener("click", () => {
@@ -396,6 +397,11 @@ newChatBtn.addEventListener("click", () => {
   textInput.focus();
 });
 
+let activeTimers = [];
+let timerLabelNodes = [];
+let pollIntervalId = null;
+let countdownIntervalId = null;
+
 function formatRemaining(dueAtSeconds) {
   const diffSec = Math.max(0, Math.round(dueAtSeconds - Date.now() / 1000));
   if (diffSec < 60) return `${diffSec}s`;
@@ -404,22 +410,55 @@ function formatRemaining(dueAtSeconds) {
   return secs ? `${mins}m ${secs}s` : `${mins}m`;
 }
 
+function updateTimerCountdowns() {
+  for (const entry of timerLabelNodes) {
+    entry.span.textContent = `${entry.label} (${formatRemaining(entry.dueAt)})`;
+  }
+}
+
+function syncTimerSchedulers() {
+  const isVisible = !document.hidden;
+  const hasTimers = activeTimers.length > 0;
+
+  if (hasTimers && isVisible) {
+    if (pollIntervalId === null) {
+      pollIntervalId = window.setInterval(pollFiredTimers, TIMER_POLL_INTERVAL_MS);
+    }
+  } else if (pollIntervalId !== null) {
+    window.clearInterval(pollIntervalId);
+    pollIntervalId = null;
+  }
+
+  if (hasTimers && isVisible && !timersPanel.hidden) {
+    if (countdownIntervalId === null) {
+      countdownIntervalId = window.setInterval(updateTimerCountdowns, 1000);
+    }
+  } else if (countdownIntervalId !== null) {
+    window.clearInterval(countdownIntervalId);
+    countdownIntervalId = null;
+  }
+}
+
 function renderTimers(timers) {
+  activeTimers = Array.isArray(timers) ? timers : [];
+  timerLabelNodes = [];
   timerListEl.textContent = "";
-  if (!timers.length) {
+  if (!activeTimers.length) {
     const empty = document.createElement("li");
     empty.className = "timer-unit";
     empty.textContent = "No active timers.";
     timerListEl.appendChild(empty);
+    syncTimerSchedulers();
     return;
   }
 
-  for (const timer of timers) {
+  for (const timer of activeTimers) {
     const li = document.createElement("li");
     li.className = "timer-item";
 
     const labelSpan = document.createElement("span");
     labelSpan.textContent = `${timer.label} (${formatRemaining(timer.due_at)})`;
+    timerLabelNodes.push({ span: labelSpan, label: timer.label, dueAt: timer.due_at });
 
     const delBtn = document.createElement("button");
     delBtn.type = "button";
@@ -444,6 +483,7 @@ function renderTimers(timers) {
     li.appendChild(delBtn);
     timerListEl.appendChild(li);
   }
+  syncTimerSchedulers();
 }
 
 async function loadMessages() {
@@ -505,6 +545,7 @@ timersToggleBtn.addEventListener("click", () => {
   if (shouldOpen) {
     timersPanel.hidden = false;
     timersToggleBtn.setAttribute("aria-expanded", "true");
+    syncTimerSchedulers();
     loadTimers();
     timerLabelInput.focus();
   }
@@ -678,6 +719,13 @@ timerForm.addEventListener("submit", async (e) => {
   }
 });
 
+document.addEventListener("visibilitychange", () => {
+  syncTimerSchedulers();
+  if (!document.hidden && activeTimers.length > 0) {
+    pollFiredTimers();
+  }
+});
+
 loadMessages();
+pollFiredTimers();
 loadTimers();
-window.setInterval(pollFiredTimers, TIMER_POLL_INTERVAL_MS);
