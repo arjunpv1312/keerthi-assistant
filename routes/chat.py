@@ -101,9 +101,9 @@ def _prepare_chat_request():
         session_id,
         message,
         now=rt.time.monotonic(),
-        max_history=MAX_HISTORY,
-        max_sessions=MAX_SESSIONS,
-        ttl_seconds=SESSION_TTL_SECONDS,
+        max_history=rt.MAX_HISTORY,
+        max_sessions=rt.MAX_SESSIONS,
+        ttl_seconds=rt.SESSION_TTL_SECONDS,
     )
     return (
         rt,
@@ -284,8 +284,8 @@ def chat():
         message,
         reply,
         now=rt.time.monotonic(),
-        max_history=MAX_HISTORY,
-        max_sessions=MAX_SESSIONS,
+        max_history=rt.MAX_HISTORY,
+        max_sessions=rt.MAX_SESSIONS,
     )
     payload = {"reply": reply}
     if prepared_draft is not None:
