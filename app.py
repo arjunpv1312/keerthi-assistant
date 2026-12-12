@@ -5,6 +5,7 @@ import time
 
 import anthropic
 from flask import Flask, Response, current_app, jsonify, request, send_from_directory, stream_with_context
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 from config import (
     DB_PATH,
@@ -24,10 +25,13 @@ from config import (
     MODEL,
     RATE_LIMIT_MAX_REQUESTS,
     RATE_LIMIT_WINDOW_SECONDS,
+    READ_RATE_LIMIT_MAX_REQUESTS,
+    READ_RATE_LIMIT_WINDOW_SECONDS,
     SESSION_ID_RE,
     SESSION_TTL_SECONDS,
     SYSTEM_PROMPT,
     TIMER_CHECK_INTERVAL_SECONDS,
+    TRUST_PROXY_HOPS,
     parse_bool_env as _parse_bool_env,
     parse_port_env as _parse_port_env,
 )
@@ -69,6 +73,11 @@ session_store = SessionStore(
 rate_limiter = SlidingWindowRateLimiter(
     max_requests=RATE_LIMIT_MAX_REQUESTS,
     window_seconds=RATE_LIMIT_WINDOW_SECONDS,
+    max_keys=MAX_RATE_LIMIT_KEYS,
+)
+read_rate_limiter = SlidingWindowRateLimiter(
+    max_requests=READ_RATE_LIMIT_MAX_REQUESTS,
+    window_seconds=READ_RATE_LIMIT_WINDOW_SECONDS,
     max_keys=MAX_RATE_LIMIT_KEYS,
 )
 histories = session_store.histories
@@ -186,14 +195,21 @@ def _parse_chat_payload(data):
     return (message, session_id), None
 
 
-def _enforce_rate_limit():
-    """Return a 429 response if the caller exceeded the rate limit, else None."""
+def _enforce_rate_limit(
+    limiter=None,
+    max_requests: int | None = None,
+    window_seconds: int | None = None,
+):
+    """Return a 429 response if the caller exceeded the given rate limiter, else None."""
+    active_limiter = rate_limiter if limiter is None else limiter
+    limit = RATE_LIMIT_MAX_REQUESTS if max_requests is None else max_requests
+    window = RATE_LIMIT_WINDOW_SECONDS if window_seconds is None else window_seconds
     client_key = request.remote_addr or "unknown"
-    allowed, retry_after = rate_limiter.check(
+    allowed, retry_after = active_limiter.check(
         client_key,
         now=time.monotonic(),
-        max_requests=RATE_LIMIT_MAX_REQUESTS,
-        window_seconds=RATE_LIMIT_WINDOW_SECONDS,
+        max_requests=limit,
+        window_seconds=window,
     )
     if allowed:
         return None
@@ -206,6 +222,15 @@ def _enforce_rate_limit():
     response.status_code = 429
     response.headers["Retry-After"] = str(retry_after)
     return response
+
+
+def _enforce_read_rate_limit():
+    """Apply the higher-budget read/poll rate limit."""
+    return _enforce_rate_limit(
+        limiter=read_rate_limiter,
+        max_requests=READ_RATE_LIMIT_MAX_REQUESTS,
+        window_seconds=READ_RATE_LIMIT_WINDOW_SECONDS,
+    )
 
 
 def _prepare_chat_request():
@@ -523,6 +548,10 @@ def chat_stream():
 
 def list_messages():
     """Return persisted messages for a validated session_id."""
+    limit_response = _enforce_read_rate_limit()
+    if limit_response is not None:
+        return limit_response
+
     session_id, err = _validate_session_id(request.args.get("session_id"))
     if err is not None:
         return err
@@ -539,6 +568,10 @@ def list_messages():
 
 def list_timers():
     """Return pending timers scoped to a validated session_id."""
+    limit_response = _enforce_read_rate_limit()
+    if limit_response is not None:
+        return limit_response
+
     session_id, err = _validate_session_id(request.args.get("session_id"))
     if err is not None:
         return err
@@ -592,6 +625,10 @@ def create_timer():
 
 def delete_timer(timer_id: int):
     """Cancel a timer belonging to session_id."""
+    limit_response = _enforce_read_rate_limit()
+    if limit_response is not None:
+        return limit_response
+
     session_id, err = _validate_session_id(request.args.get("session_id"))
     if err is not None:
         return err
@@ -604,6 +641,10 @@ def delete_timer(timer_id: int):
 
 def poll_timers():
     """Fire and return newly triggered timers for session_id."""
+    limit_response = _enforce_read_rate_limit()
+    if limit_response is not None:
+        return limit_response
+
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"error": "invalid request"}), 400
@@ -619,6 +660,10 @@ def poll_timers():
 
 def list_email_drafts():
     """List pending unconfirmed email drafts scoped to session_id."""
+    limit_response = _enforce_read_rate_limit()
+    if limit_response is not None:
+        return limit_response
+
     session_id, err = _validate_session_id(request.args.get("session_id"))
     if err is not None:
         return err
@@ -703,6 +748,10 @@ def confirm_email_draft():
 
 def delete_email_draft(draft_id: int):
     """Cancel a pending email draft scoped to session_id."""
+    limit_response = _enforce_read_rate_limit()
+    if limit_response is not None:
+        return limit_response
+
     session_id, err = _validate_session_id(request.args.get("session_id"))
     if err is not None:
         return err
@@ -718,6 +767,7 @@ def create_app(
     model: str | None = None,
     db_path: str | None = None,
     email_sender=None,
+    trust_proxy_hops: int | None = None,
 ) -> Flask:
     """Create and configure the Flask application instance."""
     flask_app = Flask(__name__, static_folder="static", static_url_path="")
@@ -728,6 +778,20 @@ def create_app(
     flask_app.config["ANTHROPIC_MODEL"] = (
         model.strip() if isinstance(model, str) and model.strip() else None
     )
+
+    hops = (
+        TRUST_PROXY_HOPS
+        if trust_proxy_hops is None
+        else max(0, min(5, int(trust_proxy_hops)))
+    )
+    if hops > 0:
+        flask_app.wsgi_app = ProxyFix(
+            flask_app.wsgi_app,
+            x_for=hops,
+            x_proto=hops,
+            x_host=hops,
+            x_port=hops,
+        )
 
     if db_path is not None:
         custom_db = SQLiteStore(db_path)

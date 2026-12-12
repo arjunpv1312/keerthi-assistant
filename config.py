@@ -16,6 +16,8 @@ SESSION_TTL_SECONDS = 3600
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 RATE_LIMIT_WINDOW_SECONDS = 60
 RATE_LIMIT_MAX_REQUESTS = 30
+READ_RATE_LIMIT_WINDOW_SECONDS = 60
+READ_RATE_LIMIT_MAX_REQUESTS = 120
 MAX_RATE_LIMIT_KEYS = 2000
 DB_PATH = os.environ.get("KEERTHI_DB_PATH", "keerthi.db").strip() or "keerthi.db"
 MAX_TIMER_LABEL_CHARS = 120
@@ -48,13 +50,21 @@ def parse_bool_env(name: str, default: bool = False) -> bool:
     return val.strip().lower() in {"1", "true", "yes", "on"}
 
 
-def parse_port_env(name: str, default: int = 5000) -> int:
-    """Parse a TCP port environment variable within 1..65535."""
+def parse_int_env(name: str, default: int, min_val: int, max_val: int) -> int:
+    """Parse a bounded integer environment variable with a safe default."""
     raw = os.environ.get(name)
     if raw is None:
         return default
     try:
-        port = int(raw)
+        value = int(raw)
     except ValueError:
         return default
-    return port if 1 <= port <= 65535 else default
+    return value if min_val <= value <= max_val else default
+
+
+def parse_port_env(name: str, default: int = 5000) -> int:
+    """Parse a TCP port environment variable within 1..65535."""
+    return parse_int_env(name, default=default, min_val=1, max_val=65535)
+
+
+TRUST_PROXY_HOPS = parse_int_env("TRUST_PROXY_HOPS", default=0, min_val=0, max_val=5)

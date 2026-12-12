@@ -24,6 +24,7 @@ Set `ANTHROPIC_API_KEY` in `.env`, then open http://127.0.0.1:5000 in Chrome or 
 | `FLASK_DEBUG` | `false` | Set `true` only for local development |
 | `HOST` | `127.0.0.1` | Bind address |
 | `PORT` | `5000` | Listen port (`1`–`65535`) |
+| `TRUST_PROXY_HOPS` | `0` | Trusted reverse-proxy hops (`0`–`5`) for `ProxyFix` |
 | `SMTP_HOST` | *(empty)* | Optional SMTP server hostname for confirmed emails |
 | `SMTP_PORT` | `587` | SMTP server port |
 | `SMTP_USER` | *(empty)* | SMTP username |

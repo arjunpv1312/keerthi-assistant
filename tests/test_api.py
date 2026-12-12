@@ -20,11 +20,13 @@ def reset_in_memory_state():
     app_module.histories.clear()
     app_module.session_last_access.clear()
     app_module.rate_limit_buckets.clear()
+    app_module.read_rate_limiter.clear()
     app_module.db_store.clear_all()
     yield
     app_module.histories.clear()
     app_module.session_last_access.clear()
     app_module.rate_limit_buckets.clear()
+    app_module.read_rate_limiter.clear()
     app_module.db_store.clear_all()
 
 
@@ -969,3 +971,80 @@ def test_concurrent_commit_turn_matches_sqlite_order(tmp_path):
 
     assert store.histories["race-sess"] == db.get_recent_messages("race-sess", limit=40)
     db.close()
+
+
+def test_read_rate_limit_enforced_independently_of_write_limit(monkeypatch):
+    monkeypatch.setattr(
+        app_module.client.messages,
+        "create",
+        lambda **kwargs: fake_response(),
+    )
+    monkeypatch.setattr(app_module, "READ_RATE_LIMIT_MAX_REQUESTS", 3)
+    client = app_module.app.test_client()
+
+    for _ in range(3):
+        res = client.get(
+            "/api/messages?session_id=read-rl",
+            environ_base={"REMOTE_ADDR": "10.0.1.5"},
+        )
+        assert res.status_code == 200
+
+    blocked = client.get(
+        "/api/messages?session_id=read-rl",
+        environ_base={"REMOTE_ADDR": "10.0.1.5"},
+    )
+    assert blocked.status_code == 429
+    assert blocked.get_json()["error"] == "rate limit exceeded"
+    assert int(blocked.headers.get("Retry-After", "0")) >= 1
+
+    # Write bucket remains independent from read bucket
+    chat_res = client.post(
+        "/api/chat",
+        json={"message": "still works", "session_id": "read-rl"},
+        environ_base={"REMOTE_ADDR": "10.0.1.5"},
+    )
+    assert chat_res.status_code == 200
+
+
+def test_proxy_fix_opt_in_respects_x_forwarded_for_only_when_enabled(monkeypatch):
+    monkeypatch.setattr(app_module, "READ_RATE_LIMIT_MAX_REQUESTS", 1)
+
+    # Default trust_proxy_hops=0 ignores spoofed X-Forwarded-For
+    no_proxy_client = app_module.create_app(trust_proxy_hops=0).test_client()
+    assert (
+        no_proxy_client.get(
+            "/api/messages?session_id=px1",
+            headers={"X-Forwarded-For": "203.0.113.10"},
+            environ_base={"REMOTE_ADDR": "10.0.2.1"},
+        ).status_code
+        == 200
+    )
+    assert (
+        no_proxy_client.get(
+            "/api/messages?session_id=px1",
+            headers={"X-Forwarded-For": "203.0.113.11"},
+            environ_base={"REMOTE_ADDR": "10.0.2.1"},
+        ).status_code
+        == 429
+    )
+
+    app_module.read_rate_limiter.clear()
+
+    # With trust_proxy_hops=1, distinct forwarded IPs receive separate buckets
+    proxy_client = app_module.create_app(trust_proxy_hops=1).test_client()
+    assert (
+        proxy_client.get(
+            "/api/messages?session_id=px2",
+            headers={"X-Forwarded-For": "203.0.113.10"},
+            environ_base={"REMOTE_ADDR": "10.0.2.1"},
+        ).status_code
+        == 200
+    )
+    assert (
+        proxy_client.get(
+            "/api/messages?session_id=px2",
+            headers={"X-Forwarded-For": "203.0.113.11"},
+            environ_base={"REMOTE_ADDR": "10.0.2.1"},
+        ).status_code
+        == 200
+    )
