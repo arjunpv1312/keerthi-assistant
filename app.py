@@ -10,6 +10,7 @@ from config import (
     DB_PATH,
     DEFAULT_MODEL,
     EMAIL_DRAFT_TTL_SECONDS,
+    MAX_DRAFT_CONFIRM_ATTEMPTS,
     MAX_EMAIL_DRAFTS_PER_SESSION,
     MAX_HISTORY,
     MAX_MESSAGE_CHARS,
@@ -673,6 +674,7 @@ def confirm_email_draft():
         session_id=session_id,
         draft_id=draft_id,
         token_hash=hash_confirm_token(confirm_token.strip()),
+        max_attempts=MAX_DRAFT_CONFIRM_ATTEMPTS,
     )
     if claim_err is not None:
         status_map = {
@@ -680,6 +682,7 @@ def confirm_email_draft():
             "already_processed": 409,
             "expired": 410,
             "invalid_token": 403,
+            "draft_locked": 423,
         }
         return jsonify({"error": claim_err}), status_map.get(claim_err, 400)
 

@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import os
+import sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -8,7 +9,9 @@ os.environ.setdefault("ANTHROPIC_API_KEY", "test-only-not-a-real-key")
 os.environ.setdefault("KEERTHI_DB_PATH", ":memory:")
 
 import app as app_module
-from db import TimerWatcher
+from db import SQLiteStore, TimerWatcher
+import email_service
+from stores import SessionStore
 
 
 @pytest.fixture(autouse=True)
@@ -806,3 +809,163 @@ def test_chat_stream_prepare_email_draft_tool_and_followup_spacing(tmp_path):
     followup_tool_content = stream_calls[1]["messages"][-1]["content"][0]["content"]
     assert "confirm_token" not in followup_tool_content
     stream_app.config["DB_STORE"].close()
+
+
+def test_email_draft_expired_returns_410_and_lockout_on_repeated_bad_tokens(tmp_path, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(app_module.time, "time", lambda: now[0])
+    monkeypatch.setattr("db.time.time", lambda: now[0])
+
+    email_app = app_module.create_app(
+        db_path=str(tmp_path / "lockout.db"),
+        email_sender=lambda *_args: None,
+    )
+    client = email_app.test_client()
+
+    # 1. Expired draft returns 410
+    expired_draft = client.post(
+        "/api/emails/draft",
+        json={"session_id": "exp-s", "to": "a@b.com", "subject": "Old", "body": "Hi"},
+    ).get_json()["draft"]
+    now[0] += app_module.EMAIL_DRAFT_TTL_SECONDS + 5
+    exp_res = client.post(
+        "/api/emails/confirm",
+        json={
+            "session_id": "exp-s",
+            "draft_id": expired_draft["id"],
+            "confirm_token": expired_draft["confirm_token"],
+        },
+    )
+    assert exp_res.status_code == 410
+    assert exp_res.get_json() == {"error": "expired"}
+
+    # 2. Repeated wrong tokens trigger 423 draft_locked after MAX_DRAFT_CONFIRM_ATTEMPTS
+    locked_draft = client.post(
+        "/api/emails/draft",
+        json={"session_id": "lock-s", "to": "a@b.com", "subject": "Lock", "body": "Test"},
+    ).get_json()["draft"]
+
+    for _ in range(app_module.MAX_DRAFT_CONFIRM_ATTEMPTS - 1):
+        bad = client.post(
+            "/api/emails/confirm",
+            json={
+                "session_id": "lock-s",
+                "draft_id": locked_draft["id"],
+                "confirm_token": "bad-guess",
+            },
+        )
+        assert bad.status_code == 403
+        assert bad.get_json() == {"error": "invalid_token"}
+
+    lockout = client.post(
+        "/api/emails/confirm",
+        json={
+            "session_id": "lock-s",
+            "draft_id": locked_draft["id"],
+            "confirm_token": "bad-guess",
+        },
+    )
+    assert lockout.status_code == 423
+    assert lockout.get_json() == {"error": "draft_locked"}
+
+    # Even the real token is rejected once locked
+    after_lock = client.post(
+        "/api/emails/confirm",
+        json={
+            "session_id": "lock-s",
+            "draft_id": locked_draft["id"],
+            "confirm_token": locked_draft["confirm_token"],
+        },
+    )
+    assert after_lock.status_code == 409
+    assert after_lock.get_json() == {"error": "already_processed"}
+    email_app.config["DB_STORE"].close()
+
+
+def test_sqlite_schema_migration_adds_failed_attempts_to_legacy_db(tmp_path):
+    legacy_db = str(tmp_path / "legacy.db")
+    conn = sqlite3.connect(legacy_db)
+    conn.execute(
+        """
+        CREATE TABLE email_drafts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            recipient TEXT NOT NULL,
+            subject TEXT NOT NULL,
+            body TEXT NOT NULL,
+            token_hash TEXT NOT NULL,
+            status INTEGER NOT NULL DEFAULT 0,
+            expires_at REAL NOT NULL,
+            created_at REAL NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO email_drafts (session_id, recipient, subject, body, token_hash, status, expires_at, created_at)
+        VALUES ('leg', 'a@b.com', 'Old', 'Body', 'hash', 0, 9999999999, 100)
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store = SQLiteStore(legacy_db)
+    version = store._conn.execute("PRAGMA user_version").fetchone()[0]
+    row = store._conn.execute("SELECT failed_attempts, recipient FROM email_drafts").fetchone()
+    assert version == 1
+    assert row["failed_attempts"] == 0
+    assert row["recipient"] == "a@b.com"
+    store.close()
+
+
+def test_send_smtp_email_tls_and_headers(monkeypatch):
+    events = []
+
+    class FakeSMTP:
+        def __init__(self, host, port, timeout=None):
+            events.append(("connect", host, port, timeout))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def starttls(self, context=None):
+            events.append(("starttls", context is not None))
+
+        def login(self, user, password):
+            events.append(("login", user, password))
+
+        def send_message(self, msg):
+            events.append(("send", msg["From"], msg["To"], msg["Subject"], msg.get_content().strip()))
+
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.com")
+    monkeypatch.setenv("SMTP_PORT", "587")
+    monkeypatch.setenv("SMTP_USER", "bot@example.com")
+    monkeypatch.setenv("SMTP_PASSWORD", "app-secret")
+    monkeypatch.setenv("SMTP_USE_TLS", "true")
+    monkeypatch.setattr(email_service.smtplib, "SMTP", FakeSMTP)
+
+    email_service.send_smtp_email("to@example.com", "Hello", "Message body")
+
+    assert events == [
+        ("connect", "smtp.example.com", 587, 15.0),
+        ("starttls", True),
+        ("login", "bot@example.com", "app-secret"),
+        ("send", "bot@example.com", "to@example.com", "Hello", "Message body"),
+    ]
+
+
+def test_concurrent_commit_turn_matches_sqlite_order(tmp_path):
+    db = SQLiteStore(str(tmp_path / "order.db"))
+    store = SessionStore(max_history=40, max_sessions=10, ttl_seconds=3600, db_store=db)
+
+    def worker(i: int):
+        store.commit_turn("race-sess", f"u-{i}", f"a-{i}", now=float(i))
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(worker, range(16)))
+
+    assert store.histories["race-sess"] == db.get_recent_messages("race-sess", limit=40)
+    db.close()

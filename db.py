@@ -5,6 +5,9 @@ import threading
 import time
 
 
+CURRENT_SCHEMA_VERSION = 1
+
+
 class SQLiteStore:
     """Thread-safe parameterized SQLite persistence for chat messages and timers."""
 
@@ -76,6 +79,7 @@ class SQLiteStore:
                     body TEXT NOT NULL,
                     token_hash TEXT NOT NULL,
                     status INTEGER NOT NULL DEFAULT 0 CHECK (status IN (0, 1, 2, 3)),
+                    failed_attempts INTEGER NOT NULL DEFAULT 0,
                     expires_at REAL NOT NULL,
                     created_at REAL NOT NULL
                 )
@@ -87,7 +91,22 @@ class SQLiteStore:
                 ON email_drafts (session_id, status, expires_at)
                 """
             )
+            self._migrate_schema()
             self._conn.commit()
+
+    def _migrate_schema(self) -> None:
+        """Apply idempotent forward schema migrations tracked via PRAGMA user_version."""
+        version = self._conn.execute("PRAGMA user_version").fetchone()[0]
+        if version < 1:
+            columns = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(email_drafts)").fetchall()
+            }
+            if "failed_attempts" not in columns:
+                self._conn.execute(
+                    "ALTER TABLE email_drafts ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0"
+                )
+            self._conn.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION}")
 
     def append_turn(
         self,
@@ -332,14 +351,15 @@ class SQLiteStore:
         draft_id: int,
         token_hash: str,
         now: float | None = None,
+        max_attempts: int = 5,
     ) -> tuple[dict | None, str | None]:
-        """Verify token & ownership and atomically mark draft as sending (status=3)."""
+        """Verify token & ownership, enforce attempt lockout, and claim draft (status=3)."""
         current = time.time() if now is None else now
         with self._lock:
             with self._conn:
                 row = self._conn.execute(
                     """
-                    SELECT id, recipient, subject, body, token_hash, status, expires_at, created_at
+                    SELECT id, recipient, subject, body, token_hash, status, failed_attempts, expires_at, created_at
                     FROM email_drafts
                     WHERE id = ? AND session_id = ?
                     """,
@@ -352,6 +372,25 @@ class SQLiteStore:
                 if row["expires_at"] < current:
                     return None, "expired"
                 if not hmac.compare_digest(row["token_hash"], token_hash):
+                    attempts = row["failed_attempts"] + 1
+                    if attempts >= max_attempts:
+                        self._conn.execute(
+                            """
+                            UPDATE email_drafts
+                            SET failed_attempts = ?, status = 2
+                            WHERE id = ? AND session_id = ? AND status = 0
+                            """,
+                            (attempts, draft_id, session_id),
+                        )
+                        return None, "draft_locked"
+                    self._conn.execute(
+                        """
+                        UPDATE email_drafts
+                        SET failed_attempts = ?
+                        WHERE id = ? AND session_id = ? AND status = 0
+                        """,
+                        (attempts, draft_id, session_id),
+                    )
                     return None, "invalid_token"
                 self._conn.execute(
                     "UPDATE email_drafts SET status = 3 WHERE id = ? AND session_id = ? AND status = 0",

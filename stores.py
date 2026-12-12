@@ -165,8 +165,8 @@ class SessionStore:
             self.histories.move_to_end(session_id)
             self.last_access[session_id] = now
 
-        if self.db_store is not None:
-            self.db_store.append_turn(session_id, message, reply)
+            if self.db_store is not None:
+                self.db_store.append_turn(session_id, message, reply)
 
     def clear(self) -> None:
         """Clear all stored sessions and access timestamps."""
