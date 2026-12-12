@@ -6,6 +6,15 @@ const micBtn = document.getElementById("micBtn");
 const langBtn = document.getElementById("langBtn");
 const statusEl = document.getElementById("status");
 const newChatBtn = document.getElementById("newChatBtn");
+const timersToggleBtn = document.getElementById("timersToggleBtn");
+const timersPanel = document.getElementById("timersPanel");
+const timerForm = document.getElementById("timerForm");
+const timerLabelInput = document.getElementById("timerLabel");
+const timerMinutesInput = document.getElementById("timerMinutes");
+const timerListEl = document.getElementById("timerList");
+
+const SESSION_STORAGE_KEY = "keerthi_session_id";
+const TIMER_POLL_INTERVAL_MS = 15000;
 
 const LANG_OPTIONS = [
   { code: "en-IN", label: "EN" },
@@ -34,7 +43,29 @@ function createSessionId() {
   return `session-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-let sessionId = createSessionId();
+function loadOrCreateSessionId() {
+  try {
+    const existing = window.sessionStorage.getItem(SESSION_STORAGE_KEY);
+    if (existing && /^[A-Za-z0-9_-]{1,64}$/.test(existing)) {
+      return existing;
+    }
+  } catch (_err) {
+    // Ignore sessionStorage restrictions
+  }
+  const fresh = createSessionId();
+  saveSessionId(fresh);
+  return fresh;
+}
+
+function saveSessionId(id) {
+  try {
+    window.sessionStorage.setItem(SESSION_STORAGE_KEY, id);
+  } catch (_err) {
+    // Ignore sessionStorage restrictions
+  }
+}
+
+let sessionId = loadOrCreateSessionId();
 
 function addMessage(text, who) {
   const div = document.createElement("div");
@@ -319,10 +350,158 @@ newChatBtn.addEventListener("click", () => {
   }
   stopSpeaking();
   sessionId = createSessionId();
+  saveSessionId(sessionId);
   while (chatEl.children.length > 1) {
     chatEl.removeChild(chatEl.lastElementChild);
   }
   textInput.value = "";
   statusEl.textContent = "";
+  renderTimers([]);
   textInput.focus();
 });
+
+function formatRemaining(dueAtSeconds) {
+  const diffSec = Math.max(0, Math.round(dueAtSeconds - Date.now() / 1000));
+  if (diffSec < 60) return `${diffSec}s`;
+  const mins = Math.floor(diffSec / 60);
+  const secs = diffSec % 60;
+  return secs ? `${mins}m ${secs}s` : `${mins}m`;
+}
+
+function renderTimers(timers) {
+  timerListEl.textContent = "";
+  if (!timers.length) {
+    const empty = document.createElement("li");
+    empty.className = "timer-unit";
+    empty.textContent = "No active timers.";
+    timerListEl.appendChild(empty);
+    return;
+  }
+
+  for (const timer of timers) {
+    const li = document.createElement("li");
+    li.className = "timer-item";
+
+    const labelSpan = document.createElement("span");
+    labelSpan.textContent = `${timer.label} (${formatRemaining(timer.due_at)})`;
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "timer-del-btn";
+    delBtn.textContent = "×";
+    delBtn.setAttribute("aria-label", `Cancel timer ${timer.label}`);
+    delBtn.addEventListener("click", async () => {
+      try {
+        const res = await fetch(
+          `/api/timers/${encodeURIComponent(timer.id)}?session_id=${encodeURIComponent(sessionId)}`,
+          { method: "DELETE" },
+        );
+        if (res.ok) {
+          loadTimers();
+        }
+      } catch (_err) {
+        statusEl.textContent = "Could not cancel timer";
+      }
+    });
+
+    li.appendChild(labelSpan);
+    li.appendChild(delBtn);
+    timerListEl.appendChild(li);
+  }
+}
+
+async function loadMessages() {
+  try {
+    const res = await fetch(
+      `/api/messages?session_id=${encodeURIComponent(sessionId)}`,
+    );
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data || !Array.isArray(data.messages)) return;
+    for (const msg of data.messages) {
+      if (msg.role === "user" || msg.role === "assistant") {
+        addMessage(msg.content, msg.role);
+      }
+    }
+  } catch (_err) {
+    // Keep default greeting on load error
+  }
+}
+
+async function loadTimers() {
+  try {
+    const res = await fetch(
+      `/api/timers?session_id=${encodeURIComponent(sessionId)}`,
+    );
+    const data = await parseJsonSafe(res);
+    if (res.ok && data && Array.isArray(data.timers)) {
+      renderTimers(data.timers);
+    }
+  } catch (_err) {
+    // Ignore transient timer fetch failures
+  }
+}
+
+async function pollFiredTimers() {
+  try {
+    const res = await fetch("/api/timers/poll", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: sessionId }),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data || !Array.isArray(data.fired) || !data.fired.length) {
+      return;
+    }
+    for (const timer of data.fired) {
+      const notice = `⏰ Timer done: ${timer.label}`;
+      addMessage(notice, "system");
+      speak(`Timer done: ${timer.label}`);
+    }
+    loadTimers();
+  } catch (_err) {
+    // Ignore transient timer poll failures
+  }
+}
+
+timersToggleBtn.addEventListener("click", () => {
+  const isOpen = !timersPanel.hidden;
+  timersPanel.hidden = isOpen;
+  timersToggleBtn.setAttribute("aria-expanded", isOpen ? "false" : "true");
+  if (!isOpen) {
+    loadTimers();
+    timerLabelInput.focus();
+  }
+});
+
+timerForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const label = timerLabelInput.value.trim();
+  const minutes = Number(timerMinutesInput.value);
+  if (!label || !Number.isFinite(minutes) || minutes <= 0) return;
+
+  try {
+    const res = await fetch("/api/timers", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        session_id: sessionId,
+        label,
+        delay_seconds: Math.round(minutes * 60),
+      }),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok) {
+      statusEl.textContent = (data && data.error) || "Could not create timer";
+      return;
+    }
+    timerLabelInput.value = "";
+    statusEl.textContent = `Timer set for ${minutes} min`;
+    loadTimers();
+  } catch (_err) {
+    statusEl.textContent = "Could not create timer";
+  }
+});
+
+loadMessages();
+loadTimers();
+window.setInterval(pollFiredTimers, TIMER_POLL_INTERVAL_MS);

@@ -5,20 +5,24 @@ from types import SimpleNamespace
 import pytest
 
 os.environ.setdefault("ANTHROPIC_API_KEY", "test-only-not-a-real-key")
+os.environ.setdefault("KEERTHI_DB_PATH", ":memory:")
 
 import app as app_module
+from db import TimerWatcher
 
 
 @pytest.fixture(autouse=True)
 def reset_in_memory_state():
-    """Keep tests isolated by resetting session and rate-limit stores."""
+    """Keep tests isolated by resetting session, database, and rate-limit stores."""
     app_module.histories.clear()
     app_module.session_last_access.clear()
     app_module.rate_limit_buckets.clear()
+    app_module.db_store.clear_all()
     yield
     app_module.histories.clear()
     app_module.session_last_access.clear()
     app_module.rate_limit_buckets.clear()
+    app_module.db_store.clear_all()
 
 
 def fake_response():
@@ -455,3 +459,96 @@ def test_index_has_accessible_controls():
     assert 'role="log"' in html
     assert 'aria-label="Message Keerthi"' in html
     assert "Hold to talk" not in html
+    assert 'id="timersPanel"' in html
+
+
+def test_messages_persist_across_app_restart(tmp_path):
+    db_file = str(tmp_path / "keerthi.db")
+    calls = []
+
+    def fake_create(**kwargs):
+        calls.append(list(kwargs["messages"]))
+        return fake_response()
+
+    fake_client = SimpleNamespace(messages=SimpleNamespace(create=fake_create))
+
+    first_app = app_module.create_app(anthropic_client=fake_client, db_path=db_file)
+    res1 = first_app.test_client().post(
+        "/api/chat",
+        json={"message": "remember me", "session_id": "persist-1"},
+    )
+    assert res1.status_code == 200
+    first_app.config["DB_STORE"].close()
+
+    # Recreate app from same SQLite DB file (fresh empty in-memory SessionStore)
+    second_app = app_module.create_app(anthropic_client=fake_client, db_path=db_file)
+    second_client = second_app.test_client()
+
+    history_res = second_client.get("/api/messages?session_id=persist-1")
+    assert history_res.status_code == 200
+    msgs = history_res.get_json()["messages"]
+    assert [(m["role"], m["content"]) for m in msgs] == [
+        ("user", "remember me"),
+        ("assistant", "hello"),
+    ]
+
+    res2 = second_client.post(
+        "/api/chat",
+        json={"message": "still here?", "session_id": "persist-1"},
+    )
+    assert res2.status_code == 200
+    assert calls[1] == [
+        {"role": "user", "content": "remember me"},
+        {"role": "assistant", "content": "hello"},
+        {"role": "user", "content": "still here?"},
+    ]
+    second_app.config["DB_STORE"].close()
+
+
+def test_timers_crud_session_isolation_and_watcher_polling(tmp_path):
+    db_file = str(tmp_path / "timers.db")
+    timer_app = app_module.create_app(db_path=db_file)
+    client = timer_app.test_client()
+    db = timer_app.config["DB_STORE"]
+
+    # Validation checks
+    assert client.post("/api/timers", json={"session_id": "t1", "label": " ", "delay_seconds": 5}).status_code == 400
+    assert client.post("/api/timers", json={"session_id": "t1", "label": "Tea", "delay_seconds": 0}).status_code == 400
+    assert client.post("/api/timers", json={"session_id": "bad/id", "label": "Tea", "delay_seconds": 5}).status_code == 400
+
+    create_res = client.post(
+        "/api/timers",
+        json={"session_id": "t1", "label": "Check pasta", "delay_seconds": 10},
+    )
+    assert create_res.status_code == 201
+    timer = create_res.get_json()["timer"]
+    assert timer["label"] == "Check pasta"
+    assert timer["status"] == 0
+
+    # Session isolation: t2 cannot see or delete t1's timer
+    assert client.get("/api/timers?session_id=t2").get_json()["timers"] == []
+    assert client.delete(f"/api/timers/{timer['id']}?session_id=t2").status_code == 404
+    assert len(client.get("/api/timers?session_id=t1").get_json()["timers"]) == 1
+
+    # Background watcher marks timer fired once due_at is reached
+    watcher = TimerWatcher(db, interval_seconds=15.0)
+    assert watcher.run_once(now=timer["due_at"] - 1) == 0
+    assert watcher.run_once(now=timer["due_at"] + 1) == 1
+    assert client.get("/api/timers?session_id=t1").get_json()["timers"] == []
+
+    # Poll delivers fired timer once, then acknowledges it
+    poll1 = client.post("/api/timers/poll", json={"session_id": "t1"})
+    assert poll1.status_code == 200
+    assert [t["label"] for t in poll1.get_json()["fired"]] == ["Check pasta"]
+    poll2 = client.post("/api/timers/poll", json={"session_id": "t1"})
+    assert poll2.get_json()["fired"] == []
+
+    # Delete pending timer works for owning session
+    t_cancel = client.post(
+        "/api/timers",
+        json={"session_id": "t1", "label": "Cancel me", "delay_seconds": 60},
+    ).get_json()["timer"]
+    del_res = client.delete(f"/api/timers/{t_cancel['id']}?session_id=t1")
+    assert del_res.status_code == 200
+    assert del_res.get_json() == {"deleted": True}
+    db.close()

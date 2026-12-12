@@ -16,10 +16,20 @@
         <span class="brand-tag">your friendly ai</span>
       </div>
       <div class="topbar-actions">
+        <button type="button" class="new-chat-btn" id="timersToggleBtn" aria-expanded="false" aria-controls="timersPanel">⏰ Timers</button>
         <button type="button" class="new-chat-btn" id="newChatBtn">New chat</button>
         <button type="button" class="lang-btn" id="langBtn" title="Switch language" aria-label="Switch voice language, current: EN">EN</button>
       </div>
     </header>
+    <section class="timers-panel" id="timersPanel" hidden aria-label="Timers">
+      <form class="timer-form" id="timerForm">
+        <input type="text" id="timerLabel" placeholder="Reminder label..." aria-label="Timer label" maxlength="120" required>
+        <input type="number" id="timerMinutes" min="0.1" max="1440" step="any" value="5" aria-label="Delay in minutes" required>
+        <span class="timer-unit">min</span>
+        <button type="submit" class="timer-add-btn" id="timerAddBtn">Set</button>
+      </form>
+      <ul class="timer-list" id="timerList" aria-label="Pending timers"></ul>
+    </section>
     <main class="chat" id="chat" role="log" aria-live="polite" aria-label="Chat messages">
       <div class="msg msg-system">
         Hey! I'm Keerthi. Talk or type to me about anything — coding help, ideas, everyday questions, whatever. 😊
