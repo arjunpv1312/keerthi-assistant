@@ -367,18 +367,30 @@ langBtn.addEventListener("click", () => {
   updateLangButton();
 });
 
+function closePanels() {
+  timersPanel.hidden = true;
+  timersToggleBtn.setAttribute("aria-expanded", "false");
+  emailPanel.hidden = true;
+  emailToggleBtn.setAttribute("aria-expanded", "false");
+}
+
 newChatBtn.addEventListener("click", () => {
   if (activeController) {
     activeController.abort("reset");
     activeController = null;
   }
   stopSpeaking();
+  closePanels();
   sessionId = createSessionId();
   saveSessionId(sessionId);
   while (chatEl.children.length > 1) {
     chatEl.removeChild(chatEl.lastElementChild);
   }
   textInput.value = "";
+  timerLabelInput.value = "";
+  emailToInput.value = "";
+  emailSubjectInput.value = "";
+  emailBodyInput.value = "";
   statusEl.textContent = "";
   renderTimers([]);
   textInput.focus();
@@ -488,24 +500,22 @@ async function pollFiredTimers() {
 }
 
 timersToggleBtn.addEventListener("click", () => {
-  const isOpen = !timersPanel.hidden;
-  timersPanel.hidden = isOpen;
-  timersToggleBtn.setAttribute("aria-expanded", isOpen ? "false" : "true");
-  if (!isOpen) {
-    emailPanel.hidden = true;
-    emailToggleBtn.setAttribute("aria-expanded", "false");
+  const shouldOpen = timersPanel.hidden;
+  closePanels();
+  if (shouldOpen) {
+    timersPanel.hidden = false;
+    timersToggleBtn.setAttribute("aria-expanded", "true");
     loadTimers();
     timerLabelInput.focus();
   }
 });
 
 emailToggleBtn.addEventListener("click", () => {
-  const isOpen = !emailPanel.hidden;
-  emailPanel.hidden = isOpen;
-  emailToggleBtn.setAttribute("aria-expanded", isOpen ? "false" : "true");
-  if (!isOpen) {
-    timersPanel.hidden = true;
-    timersToggleBtn.setAttribute("aria-expanded", "false");
+  const shouldOpen = emailPanel.hidden;
+  closePanels();
+  if (shouldOpen) {
+    emailPanel.hidden = false;
+    emailToggleBtn.setAttribute("aria-expanded", "true");
     emailToInput.focus();
   }
 });
