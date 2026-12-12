@@ -123,6 +123,21 @@ def _request_too_large(_error):
     return jsonify({"error": "request too large"}), 413
 
 
+def _method_not_allowed(_error):
+    """Return JSON error for unsupported HTTP methods on API routes."""
+    if request.path.startswith("/api/"):
+        return jsonify({"error": "method not allowed"}), 405
+    return "Method Not Allowed", 405
+
+
+def _internal_server_error(error):
+    """Return sanitized JSON error on unhandled API exceptions."""
+    current_app.logger.exception("Unhandled server error: %s", type(error).__name__)
+    if request.path.startswith("/api/"):
+        return jsonify({"error": "internal_error"}), 500
+    return "Internal Server Error", 500
+
+
 def index():
     return send_from_directory(current_app.static_folder, "index.html")
 
@@ -449,6 +464,9 @@ def chat_stream():
                 if prepared_draft is not None:
                     yield _sse_event({"type": "email_draft", "draft": prepared_draft})
                 if tool_results is not None:
+                    need_space = bool(
+                        chunks and not chunks[-1].endswith((" ", "\n", "\t"))
+                    )
                     with anthropic_client.messages.stream(
                         model=model_name,
                         max_tokens=MAX_TOKENS,
@@ -461,6 +479,9 @@ def chat_stream():
                     ) as followup_stream:
                         for text_chunk in followup_stream.text_stream:
                             if text_chunk:
+                                if need_space and not text_chunk[0].isspace():
+                                    text_chunk = " " + text_chunk
+                                need_space = False
                                 chunks.append(text_chunk)
                                 yield _sse_event({"type": "delta", "text": text_chunk})
         except Exception:
@@ -709,7 +730,9 @@ def create_app(
         )
 
     flask_app.after_request(_add_security_headers)
+    flask_app.register_error_handler(405, _method_not_allowed)
     flask_app.register_error_handler(413, _request_too_large)
+    flask_app.register_error_handler(500, _internal_server_error)
     flask_app.add_url_rule("/", view_func=index)
     flask_app.add_url_rule("/api/health", view_func=health, methods=["GET"])
     flask_app.add_url_rule("/api/chat", view_func=chat, methods=["POST"])

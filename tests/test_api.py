@@ -716,3 +716,89 @@ def test_chat_prepare_email_draft_tool_requires_confirmation(tmp_path):
     assert confirm_res.status_code == 200
     assert sent_messages == [("prof@example.com", "Project update", "Submitted the report.")]
     tool_app.config["DB_STORE"].close()
+
+
+def test_api_error_handlers_return_sanitized_json(tmp_path, monkeypatch):
+    err_app = app_module.create_app(db_path=str(tmp_path / "err.db"))
+    err_app.config["PROPAGATE_EXCEPTIONS"] = False
+    client = err_app.test_client()
+
+    res_405 = client.get("/api/chat")
+    assert res_405.status_code == 405
+    assert res_405.get_json() == {"error": "method not allowed"}
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("secret db details")
+
+    monkeypatch.setattr(err_app.config["DB_STORE"], "list_messages", boom)
+    res_500 = client.get("/api/messages?session_id=err-sess")
+    assert res_500.status_code == 500
+    assert res_500.get_json() == {"error": "internal_error"}
+    assert "secret db details" not in res_500.get_data(as_text=True)
+    err_app.config["DB_STORE"].close()
+
+
+def test_chat_stream_prepare_email_draft_tool_and_followup_spacing(tmp_path):
+    class FakeToolStream:
+        def __init__(self, chunks, final_message=None):
+            self._chunks = chunks
+            self._final_message = final_message
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        @property
+        def text_stream(self):
+            yield from self._chunks
+
+        def get_final_message(self):
+            return self._final_message
+
+    stream_calls = []
+    sent_messages = []
+
+    def fake_stream(**kwargs):
+        stream_calls.append(kwargs)
+        if len(stream_calls) == 1:
+            final_msg = SimpleNamespace(
+                content=[
+                    SimpleNamespace(type="text", text="Sure."),
+                    SimpleNamespace(
+                        type="tool_use",
+                        id="toolu_stream_1",
+                        name="prepare_email_draft",
+                        input={
+                            "to": "team@example.com",
+                            "subject": "Standup",
+                            "body": "Running 5 min late.",
+                        },
+                    ),
+                ]
+            )
+            return FakeToolStream(["Sure."], final_message=final_msg)
+        return FakeToolStream(["Draft ready."])
+
+    fake_client = SimpleNamespace(messages=SimpleNamespace(stream=fake_stream))
+    stream_app = app_module.create_app(
+        anthropic_client=fake_client,
+        db_path=str(tmp_path / "stream_tool.db"),
+        email_sender=lambda to, subj, body: sent_messages.append((to, subj, body)),
+    )
+    res = stream_app.test_client().post(
+        "/api/chat/stream",
+        json={"message": "Email team about standup", "session_id": "stream-tool"},
+    )
+    assert res.status_code == 200
+    body = res.get_data(as_text=True)
+    assert '"type": "email_draft"' in body
+    assert '"recipient": "team@example.com"' in body
+    assert '"type": "done", "reply": "Sure. Draft ready."' in body
+    assert sent_messages == []
+
+    # Verify confirm_token was never sent to Claude in the follow-up tool_result
+    followup_tool_content = stream_calls[1]["messages"][-1]["content"][0]["content"]
+    assert "confirm_token" not in followup_tool_content
+    stream_app.config["DB_STORE"].close()
