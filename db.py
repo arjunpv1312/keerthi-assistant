@@ -18,6 +18,7 @@ class SQLiteStore:
             if parent:
                 os.makedirs(parent, exist_ok=True)
         self._lock = threading.Lock()
+        self._closed = False
         self._conn = sqlite3.connect(db_path, timeout=5.0, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
@@ -429,6 +430,46 @@ class SQLiteStore:
                 )
                 return cur.rowcount > 0
 
+    def delete_session_messages(self, session_id: str) -> int:
+        """Delete all persisted messages scoped to session_id."""
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute(
+                    "DELETE FROM messages WHERE session_id = ?",
+                    (session_id,),
+                )
+                return cur.rowcount
+
+    def purge_stale_records(
+        self,
+        now: float | None = None,
+        retention_seconds: float = 7 * 86400,
+    ) -> dict[str, int]:
+        """Remove expired email drafts and old acknowledged timers."""
+        current = time.time() if now is None else now
+        cutoff = current - retention_seconds
+        with self._lock:
+            with self._conn:
+                drafts_cur = self._conn.execute(
+                    """
+                    DELETE FROM email_drafts
+                    WHERE (status = 0 AND expires_at < ?)
+                       OR (status IN (1, 2, 3) AND created_at < ?)
+                    """,
+                    (current, cutoff),
+                )
+                timers_cur = self._conn.execute(
+                    """
+                    DELETE FROM timers
+                    WHERE status = 1 AND acknowledged = 1 AND due_at < ?
+                    """,
+                    (cutoff,),
+                )
+                return {
+                    "drafts_deleted": drafts_cur.rowcount,
+                    "timers_deleted": timers_cur.rowcount,
+                }
+
     def clear_all(self) -> None:
         """Remove all messages, timers, and email drafts (intended for tests)."""
         with self._lock:
@@ -438,17 +479,25 @@ class SQLiteStore:
                 self._conn.execute("DELETE FROM email_drafts")
 
     def close(self) -> None:
-        """Close the SQLite connection."""
+        """Close the SQLite connection idempotently."""
         with self._lock:
-            self._conn.close()
+            if not self._closed:
+                self._conn.close()
+                self._closed = True
 
 
 class TimerWatcher:
     """Periodic background checker that marks due timers as fired every interval."""
 
-    def __init__(self, db_store: SQLiteStore, interval_seconds: float = 15.0) -> None:
+    def __init__(
+        self,
+        db_store: SQLiteStore,
+        interval_seconds: float = 15.0,
+        retention_seconds: float = 7 * 86400,
+    ) -> None:
         self.db_store = db_store
         self.interval_seconds = interval_seconds
+        self.retention_seconds = retention_seconds
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -457,9 +506,16 @@ class TimerWatcher:
         return self.db_store.fire_due_timers(now=now)
 
     def _loop(self) -> None:
+        ticks = 0
         while not self._stop_event.wait(self.interval_seconds):
             try:
                 self.run_once()
+                ticks += 1
+                if ticks >= 240:
+                    ticks = 0
+                    self.db_store.purge_stale_records(
+                        retention_seconds=self.retention_seconds
+                    )
             except Exception:
                 pass
 

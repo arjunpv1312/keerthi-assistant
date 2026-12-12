@@ -1108,3 +1108,61 @@ def test_chat_single_draft_per_turn_enforced_and_create_timer_tool(tmp_path):
     timers = client.get("/api/timers?session_id=multi-tool").get_json()["timers"]
     assert [t["label"] for t in timers] == ["Stretch"]
     tool_app.config["DB_STORE"].close()
+
+
+def test_delete_messages_clears_cache_and_sqlite_scoped_to_session(tmp_path):
+    calls = []
+
+    def fake_create(**kwargs):
+        calls.append(list(kwargs["messages"]))
+        return fake_response()
+
+    del_app = app_module.create_app(
+        anthropic_client=SimpleNamespace(messages=SimpleNamespace(create=fake_create)),
+        db_path=str(tmp_path / "delete_msgs.db"),
+    )
+    client = del_app.test_client()
+
+    assert client.post("/api/chat", json={"message": "hello A", "session_id": "sess-a"}).status_code == 200
+    assert client.post("/api/chat", json={"message": "hello B", "session_id": "sess-b"}).status_code == 200
+
+    del_res = client.delete("/api/messages?session_id=sess-a")
+    assert del_res.status_code == 200
+    assert del_res.get_json() == {"deleted": 2}
+
+    assert client.get("/api/messages?session_id=sess-a").get_json()["messages"] == []
+    assert len(client.get("/api/messages?session_id=sess-b").get_json()["messages"]) == 2
+
+    # Next chat in sess-a starts with clean history
+    assert client.post("/api/chat", json={"message": "fresh A", "session_id": "sess-a"}).status_code == 200
+    assert calls[-1] == [{"role": "user", "content": "fresh A"}]
+    del_app.config["DB_STORE"].close()
+
+
+def test_purge_stale_records_and_idempotent_close(tmp_path):
+    db = SQLiteStore(str(tmp_path / "purge.db"))
+    base = 100000.0
+
+    # Expired pending draft, old cancelled draft, and active valid draft
+    db.create_email_draft("s", "a@b.com", "Exp", "B", "h1", expires_at=base - 10, created_at=base - 100)
+    old_cancel = db.create_email_draft("s", "a@b.com", "OldCancel", "B", "h2", expires_at=base + 100, created_at=base - 1000)
+    db.cancel_email_draft("s", old_cancel["id"])
+    active_draft = db.create_email_draft("s", "a@b.com", "Keep", "B", "h3", expires_at=base + 500, created_at=base)
+
+    # Old acknowledged timer vs active pending timer
+    old_t = db.create_timer("s", "OldTimer", due_at=base - 1000, created_at=base - 1100)
+    db.poll_fired_timers("s", now=base)
+    active_t = db.create_timer("s", "ActiveTimer", due_at=base + 500, created_at=base)
+
+    purged = db.purge_stale_records(now=base, retention_seconds=500)
+    assert purged == {"drafts_deleted": 2, "timers_deleted": 1}
+
+    remaining_drafts = db.list_email_drafts("s", now=base)
+    assert [d["id"] for d in remaining_drafts] == [active_draft["id"]]
+    remaining_timers = db.list_timers("s")
+    assert [t["id"] for t in remaining_timers] == [active_t["id"]]
+    assert old_t["id"] != active_t["id"]
+
+    # Idempotent close does not raise
+    db.close()
+    db.close()

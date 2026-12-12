@@ -168,6 +168,15 @@ class SessionStore:
             if self.db_store is not None:
                 self.db_store.append_turn(session_id, message, reply)
 
+    def delete_session(self, session_id: str) -> int:
+        """Remove a session from in-memory cache and SQLite persistence."""
+        with self.lock:
+            self.histories.pop(session_id, None)
+            self.last_access.pop(session_id, None)
+            if self.db_store is not None:
+                return self.db_store.delete_session_messages(session_id)
+            return 0
+
     def clear(self) -> None:
         """Clear all stored sessions and access timestamps."""
         with self.lock:

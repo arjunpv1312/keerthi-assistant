@@ -1,3 +1,4 @@
+import atexit
 import json
 import math
 import os
@@ -29,6 +30,7 @@ from config import (
     RATE_LIMIT_WINDOW_SECONDS,
     READ_RATE_LIMIT_MAX_REQUESTS,
     READ_RATE_LIMIT_WINDOW_SECONDS,
+    RETENTION_PURGE_SECONDS,
     SESSION_ID_RE,
     SESSION_TTL_SECONDS,
     SYSTEM_PROMPT,
@@ -66,6 +68,7 @@ def _build_anthropic_client(api_key: str | None = None):
 client = _build_anthropic_client()
 client_lock = threading.Lock()
 db_store = SQLiteStore(DB_PATH)
+atexit.register(db_store.close)
 session_store = SessionStore(
     max_history=MAX_HISTORY,
     max_sessions=MAX_SESSIONS,
@@ -668,6 +671,21 @@ def list_messages():
     return jsonify({"messages": active_db.list_messages(session_id, limit=limit)})
 
 
+def delete_messages():
+    """Delete persisted and cached messages scoped to a validated session_id."""
+    limit_response = _enforce_read_rate_limit()
+    if limit_response is not None:
+        return limit_response
+
+    session_id, err = _validate_session_id(request.args.get("session_id"))
+    if err is not None:
+        return err
+
+    _, active_sessions = _get_stores()
+    deleted = active_sessions.delete_session(session_id)
+    return jsonify({"deleted": deleted})
+
+
 def list_timers():
     """Return pending timers scoped to a validated session_id."""
     limit_response = _enforce_read_rate_limit()
@@ -893,6 +911,7 @@ def create_app(
     flask_app.add_url_rule("/api/chat", view_func=chat, methods=["POST"])
     flask_app.add_url_rule("/api/chat/stream", view_func=chat_stream, methods=["POST"])
     flask_app.add_url_rule("/api/messages", view_func=list_messages, methods=["GET"])
+    flask_app.add_url_rule("/api/messages", view_func=delete_messages, methods=["DELETE"])
     flask_app.add_url_rule("/api/timers", view_func=list_timers, methods=["GET"])
     flask_app.add_url_rule("/api/timers", view_func=create_timer, methods=["POST"])
     flask_app.add_url_rule(
@@ -922,7 +941,11 @@ app = create_app()
 if __name__ == "__main__":
     if not os.environ.get("ANTHROPIC_API_KEY", "").strip():
         raise RuntimeError("ANTHROPIC_API_KEY missing in environment or .env")
-    watcher = TimerWatcher(db_store, interval_seconds=TIMER_CHECK_INTERVAL_SECONDS)
+    watcher = TimerWatcher(
+        db_store,
+        interval_seconds=TIMER_CHECK_INTERVAL_SECONDS,
+        retention_seconds=RETENTION_PURGE_SECONDS,
+    )
     watcher.start()
     try:
         app.run(
@@ -932,3 +955,4 @@ if __name__ == "__main__":
         )
     finally:
         watcher.stop()
+        db_store.close()
