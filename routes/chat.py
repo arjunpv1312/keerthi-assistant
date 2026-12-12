@@ -3,12 +3,9 @@ import json
 from flask import Blueprint, Response, current_app, jsonify, request, stream_with_context
 
 from config import (
-    MAX_HISTORY,
     MAX_MESSAGE_CHARS,
-    MAX_SESSIONS,
     MAX_TOKENS,
     MAX_TOOL_TIMERS_PER_TURN,
-    SESSION_TTL_SECONDS,
     SYSTEM_PROMPT,
 )
 from db import SQLiteStore
@@ -382,8 +379,8 @@ def chat_stream():
             message,
             reply,
             now=rt.time.monotonic(),
-            max_history=MAX_HISTORY,
-            max_sessions=MAX_SESSIONS,
+            max_history=rt.MAX_HISTORY,
+            max_sessions=rt.MAX_SESSIONS,
         )
         yield _sse_event({"type": "done", "reply": reply})
 
