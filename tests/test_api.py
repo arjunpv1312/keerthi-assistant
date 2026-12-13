@@ -1192,8 +1192,8 @@ def test_request_id_header_generated_and_sanitized():
     accepted = client.get("/api/health", headers={"X-Request-ID": "trace-abc_123"})
     assert accepted.headers.get("X-Request-ID") == "trace-abc_123"
 
-    rejected = client.get("/api/health", headers={"X-Request-ID": "bad\r\nid"})
-    assert rejected.headers.get("X-Request-ID") != "bad\r\nid"
+    rejected = client.get("/api/health", headers={"X-Request-ID": "bad/id with spaces"})
+    assert rejected.headers.get("X-Request-ID") != "bad/id with spaces"
     assert len(rejected.headers.get("X-Request-ID", "")) == 16
 
 
