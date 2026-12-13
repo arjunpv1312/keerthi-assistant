@@ -1166,3 +1166,42 @@ def test_purge_stale_records_and_idempotent_close(tmp_path):
     # Idempotent close does not raise
     db.close()
     db.close()
+
+
+def test_health_reports_503_when_database_unavailable(tmp_path):
+    health_app = app_module.create_app(db_path=str(tmp_path / "health.db"))
+    client = health_app.test_client()
+
+    ok_res = client.get("/api/health")
+    assert ok_res.status_code == 200
+    assert ok_res.get_json() == {"status": "ok"}
+
+    health_app.config["DB_STORE"].close()
+    bad_res = client.get("/api/health")
+    assert bad_res.status_code == 503
+    assert bad_res.get_json() == {"status": "degraded", "error": "database_unavailable"}
+
+
+def test_request_id_header_generated_and_sanitized():
+    client = app_module.app.test_client()
+
+    generated = client.get("/api/health")
+    req_id = generated.headers.get("X-Request-ID", "")
+    assert len(req_id) == 16
+
+    accepted = client.get("/api/health", headers={"X-Request-ID": "trace-abc_123"})
+    assert accepted.headers.get("X-Request-ID") == "trace-abc_123"
+
+    rejected = client.get("/api/health", headers={"X-Request-ID": "bad\r\nid"})
+    assert rejected.headers.get("X-Request-ID") != "bad\r\nid"
+    assert len(rejected.headers.get("X-Request-ID", "")) == 16
+
+
+def test_wsgi_entrypoint_exposes_app():
+    import wsgi
+
+    try:
+        assert wsgi.application is app_module.app
+        assert wsgi.watcher is not None
+    finally:
+        wsgi.watcher.stop()

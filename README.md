@@ -14,6 +14,20 @@ python app.py
 
 Set `ANTHROPIC_API_KEY` in `.env`, then open http://127.0.0.1:5000 in Chrome or Edge.
 
+### Production WSGI Startup
+
+For multi-request or production deployments, serve [wsgi.py](wsgi.py) with a WSGI server (starting the background 15-second `TimerWatcher` automatically):
+
+```powershell
+# Windows (after pip install waitress)
+waitress-serve --host=127.0.0.1 --port=5000 wsgi:application
+
+# Linux (after pip install gunicorn)
+gunicorn -w 1 --threads 8 -b 127.0.0.1:5000 wsgi:application
+```
+
+*(Keep `-w 1` when using in-memory rate limiters and SQLite WAL so worker processes share the same `TimerWatcher` and session cache.)*
+
 ### Environment Variables
 
 | Variable | Default | Description |

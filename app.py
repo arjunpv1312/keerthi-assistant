@@ -1,11 +1,13 @@
 import atexit
 import os
+import re
 import sys
 import threading
 import time
+import uuid
 
 import anthropic
-from flask import Flask, current_app, jsonify, request, send_from_directory
+from flask import Flask, current_app, g, jsonify, request, send_from_directory
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from config import (
@@ -72,6 +74,13 @@ read_rate_limiter = SlidingWindowRateLimiter(
 histories = session_store.histories
 session_last_access = session_store.last_access
 rate_limit_buckets = rate_limiter.buckets
+REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+
+
+def _assign_request_id():
+    """Assign a validated incoming X-Request-ID or generate a fresh trace ID."""
+    incoming = request.headers.get("X-Request-ID", "").strip()
+    g.request_id = incoming if REQUEST_ID_RE.fullmatch(incoming) else uuid.uuid4().hex[:16]
 
 
 def _get_anthropic_client():
@@ -103,6 +112,9 @@ def _add_security_headers(response):
         response.headers["Cache-Control"] = "no-cache"
     elif request.path.endswith((".js", ".css")):
         response.headers["Cache-Control"] = "public, max-age=300, must-revalidate"
+    request_id = getattr(g, "request_id", None)
+    if request_id:
+        response.headers.setdefault("X-Request-ID", request_id)
     return response
 
 
@@ -127,7 +139,11 @@ def _method_not_allowed(_error):
 
 def _internal_server_error(error):
     """Return sanitized JSON error on unhandled API exceptions."""
-    current_app.logger.exception("Unhandled server error: %s", type(error).__name__)
+    current_app.logger.exception(
+        "Unhandled server error [request_id=%s]: %s",
+        getattr(g, "request_id", "-"),
+        type(error).__name__,
+    )
     if request.path.startswith("/api/"):
         return jsonify({"error": "internal_error"}), 500
     return "Internal Server Error", 500
@@ -138,6 +154,9 @@ def index():
 
 
 def health():
+    active_db = current_app.config.get("DB_STORE") or db_store
+    if not active_db.ping():
+        return jsonify({"status": "degraded", "error": "database_unavailable"}), 503
     return jsonify({"status": "ok"})
 
 
@@ -183,6 +202,7 @@ def create_app(
             db_store=custom_db,
         )
 
+    flask_app.before_request(_assign_request_id)
     flask_app.after_request(_add_security_headers)
     flask_app.register_error_handler(404, _not_found)
     flask_app.register_error_handler(405, _method_not_allowed)

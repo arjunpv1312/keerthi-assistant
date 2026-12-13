@@ -478,6 +478,17 @@ class SQLiteStore:
                 self._conn.execute("DELETE FROM timers")
                 self._conn.execute("DELETE FROM email_drafts")
 
+    def ping(self) -> bool:
+        """Return True if the SQLite connection responds to a lightweight read query."""
+        with self._lock:
+            if self._closed:
+                return False
+            try:
+                self._conn.execute("SELECT 1").fetchone()
+                return True
+            except sqlite3.Error:
+                return False
+
     def close(self) -> None:
         """Close the SQLite connection idempotently."""
         with self._lock:
