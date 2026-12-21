@@ -11,6 +11,7 @@ from flask import Flask, current_app, g, jsonify, request, send_from_directory
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from config import (
+    ANTHROPIC_VERSION,
     DB_PATH,
     DEFAULT_MODEL,
     EMAIL_DRAFT_TTL_SECONDS,
@@ -19,6 +20,7 @@ from config import (
     MAX_RATE_LIMIT_KEYS,
     MAX_REQUEST_BYTES,
     MAX_SESSIONS,
+    MAX_TOKENS,
     MODEL,
     RATE_LIMIT_MAX_REQUESTS,
     RATE_LIMIT_WINDOW_SECONDS,
@@ -48,6 +50,7 @@ def _build_anthropic_client(api_key: str | None = None):
         api_key=resolved_key,
         timeout=20.0,
         max_retries=2,
+        default_headers={"anthropic-version": ANTHROPIC_VERSION},
     )
 
 

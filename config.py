@@ -5,9 +5,39 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-DEFAULT_MODEL = "claude-haiku-4-5"
+def parse_bool_env(name: str, default: bool = False) -> bool:
+    """Parse a boolean environment variable with a safe default."""
+    val = os.environ.get(name)
+    if val is None:
+        return default
+    return val.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def parse_int_env(name: str, default: int, min_val: int, max_val: int) -> int:
+    """Parse a bounded integer environment variable with a safe default."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if min_val <= value <= max_val else default
+
+
+def parse_port_env(name: str, default: int = 5000) -> int:
+    """Parse a TCP port environment variable within 1..65535."""
+    return parse_int_env(name, default=default, min_val=1, max_val=65535)
+
+
+DEFAULT_MODEL = "claude-opus-5-5"
 MODEL = os.environ.get("ANTHROPIC_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL
-MAX_TOKENS = 300
+DEFAULT_ANTHROPIC_VERSION = "2026-10-21"
+ANTHROPIC_VERSION = (
+    os.environ.get("ANTHROPIC_VERSION", DEFAULT_ANTHROPIC_VERSION).strip()
+    or DEFAULT_ANTHROPIC_VERSION
+)
+MAX_TOKENS = parse_int_env("ANTHROPIC_MAX_TOKENS", default=1024, min_val=1, max_val=8192)
 MAX_HISTORY = 20
 MAX_MESSAGE_CHARS = 2000
 MAX_REQUEST_BYTES = 32 * 1024
@@ -42,31 +72,6 @@ SYSTEM_PROMPT = (
     "only prepare an email draft with prepare_email_draft (awaiting explicit user "
     "confirmation, never claim it was sent) or set a reminder timer with create_timer."
 )
-
-
-def parse_bool_env(name: str, default: bool = False) -> bool:
-    """Parse a boolean environment variable with a safe default."""
-    val = os.environ.get(name)
-    if val is None:
-        return default
-    return val.strip().lower() in {"1", "true", "yes", "on"}
-
-
-def parse_int_env(name: str, default: int, min_val: int, max_val: int) -> int:
-    """Parse a bounded integer environment variable with a safe default."""
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    try:
-        value = int(raw)
-    except ValueError:
-        return default
-    return value if min_val <= value <= max_val else default
-
-
-def parse_port_env(name: str, default: int = 5000) -> int:
-    """Parse a TCP port environment variable within 1..65535."""
-    return parse_int_env(name, default=default, min_val=1, max_val=65535)
 
 
 TRUST_PROXY_HOPS = parse_int_env("TRUST_PROXY_HOPS", default=0, min_val=0, max_val=5)

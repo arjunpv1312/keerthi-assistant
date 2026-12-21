@@ -33,7 +33,9 @@ gunicorn -w 1 --threads 8 -b 127.0.0.1:5000 wsgi:application
 | Variable | Default | Description |
 | --- | --- | --- |
 | `ANTHROPIC_API_KEY` | *(required)* | Anthropic API key used when running the server |
-| `ANTHROPIC_MODEL` | `claude-haiku-4-5` | Claude model ID |
+| `ANTHROPIC_MODEL` | `claude-opus-5-5` | Claude model ID |
+| `ANTHROPIC_VERSION` | `2026-10-21` | `anthropic-version` API header |
+| `ANTHROPIC_MAX_TOKENS` | `1024` | Max output tokens per reply (`1`–`8192`) |
 | `KEERTHI_DB_PATH` | `keerthi.db` | Path to the SQLite database file (`:memory:` supported) |
 | `FLASK_DEBUG` | `false` | Set `true` only for local development |
 | `HOST` | `127.0.0.1` | Bind address |

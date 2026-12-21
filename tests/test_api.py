@@ -347,7 +347,12 @@ def test_system_prompt_and_role_cannot_be_overridden_by_payload(monkeypatch):
 
 
 def test_default_model_and_create_app_without_api_key(monkeypatch):
-    assert app_module.MODEL == "claude-haiku-4-5"
+    assert app_module.MODEL == "claude-opus-5-5"
+    assert app_module.ANTHROPIC_VERSION == "2026-10-21"
+    assert app_module.MAX_TOKENS == 1024
+
+    built_client = app_module._build_anthropic_client("test-only-key")
+    assert built_client.default_headers.get("anthropic-version") == "2026-10-21"
 
     # Simulate unconfigured client & missing API key -> clean 503 instead of import crash
     monkeypatch.setattr(app_module, "client", None)
