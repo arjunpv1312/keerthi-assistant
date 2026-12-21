@@ -59,13 +59,13 @@ node --check static/app.js
 
 ## What Works Now
 
-- Streaming chat via `POST /api/chat/stream` (SSE) and JSON chat via `POST /api/chat` with `session_id` validation, 32 KB request cap, per-IP rate limiting (30 req/min), and HTTP security headers
-- Persistent SQLite storage (`db.py`) for conversation turns (`GET /api/messages`), session-scoped timers (`GET/POST /api/timers`, `DELETE /api/timers/<id>`, `POST /api/timers/poll`), and confirmed email drafts (`GET /api/emails/drafts`, `POST /api/emails/draft`, `POST /api/emails/confirm`, `DELETE /api/emails/drafts/<id>`)
-- Draft-only `prepare_email_draft` AI tool with single-use SHA-256-hashed confirmation tokens (`email_service.py`); emails are never sent without explicit user confirmation in the UI
+- Streaming chat via `POST /api/chat/stream` (SSE with idle-timeout reset) and JSON chat via `POST /api/chat` with `session_id` validation, 32 KB request cap, separate write/read rate limits, `X-Request-ID` tracing, and HTTP security headers
+- Persistent SQLite storage (`db.py`) for conversation turns (`GET/DELETE /api/messages`, `POST /api/sessions/summaries`), session-scoped timers (`GET/POST /api/timers`, `DELETE /api/timers/<id>`, `POST /api/timers/poll`), and confirmed email drafts (`GET /api/emails/drafts`, `POST /api/emails/draft`, `POST /api/emails/confirm`, `DELETE /api/emails/drafts/<id>`)
+- AI tools for `create_timer` (chat/voice timer creation) and draft-only `prepare_email_draft` with single-use SHA-256-hashed confirmation tokens (`email_service.py`); emails are never sent without explicit user confirmation in the UI
 - Thread-safe, LRU- and TTL-bounded in-memory session cache (`stores.py`) hydrated from SQLite across restarts
-- Browser voice input (click-to-toggle) and speech output across English, Malayalam, Tamil, and Hindi
-- Accessible WCAG AA UI with keyboard navigation and mobile `100dvh` layout
-- Health check at `GET /api/health`
+- Browser voice input (click-to-toggle), spoken reply mute toggle (`🔊`/`🔇`), and speech output across English, Malayalam, Tamil, and Hindi
+- Client-scoped `💬 History` conversation switcher, `Clear` history button, XSS-safe fenced/inline code-block rendering, accessible WCAG AA UI, and mobile `100dvh` layout
+- Database-aware readiness check at `GET /api/health` (`200` when healthy, `503` if degraded)
 
 ## Known Limits
 
