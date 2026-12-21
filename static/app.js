@@ -5,6 +5,8 @@ const sendBtn = document.getElementById("sendBtn");
 const micBtn = document.getElementById("micBtn");
 const langBtn = document.getElementById("langBtn");
 const statusEl = document.getElementById("status");
+const voiceToggleBtn = document.getElementById("voiceToggleBtn");
+const clearHistoryBtn = document.getElementById("clearHistoryBtn");
 const newChatBtn = document.getElementById("newChatBtn");
 const timersToggleBtn = document.getElementById("timersToggleBtn");
 const timersPanel = document.getElementById("timersPanel");
@@ -20,6 +22,7 @@ const emailSubjectInput = document.getElementById("emailSubject");
 const emailBodyInput = document.getElementById("emailBody");
 
 const SESSION_STORAGE_KEY = "keerthi_session_id";
+const VOICE_MUTED_KEY = "keerthi_voice_muted";
 const TIMER_POLL_INTERVAL_MS = 15000;
 
 const LANG_OPTIONS = [
@@ -37,6 +40,16 @@ const speechSupported = Boolean(SpeechRecognition);
 let langIndex = 0;
 let isSending = false;
 let activeController = null;
+
+function loadVoiceMuted() {
+  try {
+    return window.localStorage.getItem(VOICE_MUTED_KEY) === "1";
+  } catch (_err) {
+    return false;
+  }
+}
+
+let isVoiceMuted = loadVoiceMuted();
 
 function createSessionId() {
   if (window.crypto && typeof window.crypto.randomUUID === "function") {
@@ -281,7 +294,7 @@ async function sendMessage(text) {
 }
 
 function speak(text) {
-  if (!("speechSynthesis" in window)) return;
+  if (isVoiceMuted || !("speechSynthesis" in window)) return;
 
   const textWithoutEmoji = text
     .replace(/\p{Extended_Pictographic}/gu, "")
@@ -379,6 +392,32 @@ langBtn.addEventListener("click", () => {
   updateLangButton();
 });
 
+function updateVoiceButton() {
+  voiceToggleBtn.textContent = isVoiceMuted ? "🔇" : "🔊";
+  voiceToggleBtn.setAttribute("aria-pressed", isVoiceMuted ? "true" : "false");
+  voiceToggleBtn.setAttribute(
+    "aria-label",
+    isVoiceMuted ? "Voice replies muted" : "Voice replies enabled",
+  );
+  voiceToggleBtn.title = isVoiceMuted
+    ? "Unmute spoken replies"
+    : "Mute spoken replies";
+}
+
+updateVoiceButton();
+voiceToggleBtn.addEventListener("click", () => {
+  isVoiceMuted = !isVoiceMuted;
+  if (isVoiceMuted) {
+    stopSpeaking();
+  }
+  try {
+    window.localStorage.setItem(VOICE_MUTED_KEY, isVoiceMuted ? "1" : "0");
+  } catch (_err) {
+    // Ignore localStorage restrictions
+  }
+  updateVoiceButton();
+});
+
 function closePanels() {
   timersPanel.hidden = true;
   timersToggleBtn.setAttribute("aria-expanded", "false");
@@ -387,19 +426,39 @@ function closePanels() {
   syncTimerSchedulers();
 }
 
-newChatBtn.addEventListener("click", () => {
+function resetChatLog() {
   if (activeController) {
     activeController.abort("reset");
     activeController = null;
   }
   stopSpeaking();
   closePanels();
-  sessionId = createSessionId();
-  saveSessionId(sessionId);
   while (chatEl.children.length > 1) {
     chatEl.removeChild(chatEl.lastElementChild);
   }
   textInput.value = "";
+}
+
+clearHistoryBtn.addEventListener("click", async () => {
+  resetChatLog();
+  try {
+    const res = await fetch(
+      `/api/messages?session_id=${encodeURIComponent(sessionId)}`,
+      { method: "DELETE" },
+    );
+    statusEl.textContent = res.ok
+      ? "Chat history cleared"
+      : "Could not clear saved history";
+  } catch (_err) {
+    statusEl.textContent = "Could not clear saved history";
+  }
+  textInput.focus();
+});
+
+newChatBtn.addEventListener("click", () => {
+  resetChatLog();
+  sessionId = createSessionId();
+  saveSessionId(sessionId);
   timerLabelInput.value = "";
   emailToInput.value = "";
   emailSubjectInput.value = "";

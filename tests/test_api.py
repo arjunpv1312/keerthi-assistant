@@ -472,6 +472,9 @@ def test_index_has_accessible_controls():
     assert 'aria-label="Message Keerthi"' in html
     assert "Hold to talk" not in html
     assert 'id="timersPanel"' in html
+    assert 'id="voiceToggleBtn"' in html
+    assert 'id="clearHistoryBtn"' in html
+    assert 'rel="icon"' in html
 
 
 def test_messages_persist_across_app_restart(tmp_path):
