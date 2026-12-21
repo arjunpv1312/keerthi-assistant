@@ -1,5 +1,6 @@
 import json
 
+import anthropic
 from flask import Blueprint, Response, current_app, jsonify, request, stream_with_context
 
 from config import (
@@ -222,6 +223,31 @@ def _sse_event(payload: dict) -> str:
     return f"data: {json.dumps(payload)}\n\n"
 
 
+def _classify_anthropic_error(exc: Exception) -> tuple[int, str, str]:
+    """Map Anthropic SDK exceptions to safe HTTP statuses, error codes, and user replies."""
+    if isinstance(exc, anthropic.APITimeoutError):
+        return 504, "upstream_timeout", "That took too long—want to try again?"
+    if isinstance(exc, anthropic.RateLimitError):
+        return (
+            429,
+            "upstream_rate_limit",
+            "I'm getting too many requests right now—try again in a moment.",
+        )
+    if isinstance(exc, (anthropic.AuthenticationError, anthropic.PermissionDeniedError)):
+        return (
+            502,
+            "upstream_auth_error",
+            "API authentication failed. Check ANTHROPIC_API_KEY in .env.",
+        )
+    if isinstance(exc, (anthropic.BadRequestError, anthropic.NotFoundError)):
+        return (
+            502,
+            "upstream_bad_request",
+            "Model or request was rejected by the AI provider. Check ANTHROPIC_MODEL and ANTHROPIC_VERSION in .env.",
+        )
+    return 500, "upstream_error", "Oops, my brain glitched. Try again?"
+
+
 @chat_bp.route("/api/chat", methods=["POST"])
 def chat():
     prepared, error_response = _prepare_chat_request()
@@ -267,14 +293,10 @@ def chat():
             )
         else:
             reply = _extract_text(response.content).strip() or "Hmm, not sure what to say."
-    except Exception:
+    except Exception as exc:
         current_app.logger.exception("Claude API call failed")
-        return jsonify(
-            {
-                "reply": "Oops, my brain glitched. Try again?",
-                "error": "upstream_error",
-            }
-        ), 500
+        status_code, err_code, reply_text = _classify_anthropic_error(exc)
+        return jsonify({"reply": reply_text, "error": err_code}), status_code
 
     active_sessions.commit_turn(
         session_id,
@@ -362,13 +384,14 @@ def chat_stream():
         except GeneratorExit:
             logger.debug("SSE client disconnected before stream completion")
             return
-        except Exception:
+        except Exception as exc:
             logger.exception("Claude streaming API call failed")
+            _status_code, err_code, reply_text = _classify_anthropic_error(exc)
             yield _sse_event(
                 {
                     "type": "error",
-                    "error": "upstream_error",
-                    "reply": "Oops, my brain glitched. Try again?",
+                    "error": err_code,
+                    "reply": reply_text,
                 }
             )
             return

@@ -3,6 +3,8 @@ import os
 import sqlite3
 from types import SimpleNamespace
 
+import anthropic
+import httpx2
 import pytest
 
 os.environ.setdefault("ANTHROPIC_API_KEY", "test-only-not-a-real-key")
@@ -1210,3 +1212,66 @@ def test_wsgi_entrypoint_exposes_app():
         assert wsgi.watcher is not None
     finally:
         wsgi.watcher.stop()
+
+
+def test_anthropic_error_classification_on_chat_and_stream(monkeypatch):
+    req = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+    auth_resp = httpx2.Response(401, request=req)
+    rate_resp = httpx2.Response(429, request=req)
+    bad_req_resp = httpx2.Response(400, request=req)
+
+    cases = [
+        (anthropic.APITimeoutError(request=req), 504, "upstream_timeout"),
+        (
+            anthropic.RateLimitError("rate limited", response=rate_resp, body=None),
+            429,
+            "upstream_rate_limit",
+        ),
+        (
+            anthropic.AuthenticationError("invalid api key sk-secret", response=auth_resp, body=None),
+            502,
+            "upstream_auth_error",
+        ),
+        (
+            anthropic.BadRequestError("invalid model", response=bad_req_resp, body=None),
+            502,
+            "upstream_bad_request",
+        ),
+    ]
+
+    client = app_module.app.test_client()
+    for exc, expected_status, expected_error in cases:
+        monkeypatch.setattr(
+            app_module.client.messages,
+            "create",
+            lambda *_a, _e=exc, **_kw: (_ for _ in ()).throw(_e),
+        )
+        res = client.post(
+            "/api/chat",
+            json={"message": "hi", "session_id": "err-class"},
+        )
+        assert res.status_code == expected_status
+        body = res.get_json()
+        assert body["error"] == expected_error
+        assert "sk-secret" not in str(body)
+
+    # Also verify streaming path emits classified error event without leaking raw exception
+    class ErrorStream:
+        def __enter__(self):
+            raise anthropic.AuthenticationError("bad sk-secret", response=auth_resp, body=None)
+
+        def __exit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(
+        app_module.client.messages,
+        "stream",
+        lambda **_kw: ErrorStream(),
+    )
+    stream_res = client.post(
+        "/api/chat/stream",
+        json={"message": "hi", "session_id": "err-class-stream"},
+    )
+    stream_body = stream_res.get_data(as_text=True)
+    assert '"error": "upstream_auth_error"' in stream_body
+    assert "sk-secret" not in stream_body

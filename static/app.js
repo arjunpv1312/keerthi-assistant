@@ -29,7 +29,8 @@ const LANG_OPTIONS = [
   { code: "hi-IN", label: "HI" },
 ];
 const SPEECH_ERROR_MSG = "Didn't catch that, try again";
-const REQUEST_TIMEOUT_MS = 25000;
+const STREAM_IDLE_TIMEOUT_MS = 30000;
+const MAX_REQUEST_TIMEOUT_MS = 60000;
 const SpeechRecognition =
   window.SpeechRecognition || window.webkitSpeechRecognition;
 const speechSupported = Boolean(SpeechRecognition);
@@ -152,10 +153,19 @@ async function sendMessage(text) {
 
   const controller = new AbortController();
   activeController = controller;
-  const timeoutId = window.setTimeout(
+  let idleTimeoutId = null;
+  const resetIdleTimeout = () => {
+    window.clearTimeout(idleTimeoutId);
+    idleTimeoutId = window.setTimeout(
+      () => controller.abort("timeout"),
+      STREAM_IDLE_TIMEOUT_MS,
+    );
+  };
+  const overallTimeoutId = window.setTimeout(
     () => controller.abort("timeout"),
-    REQUEST_TIMEOUT_MS,
+    MAX_REQUEST_TIMEOUT_MS,
   );
+  resetIdleTimeout();
   let hasFinalized = false;
 
   try {
@@ -186,6 +196,7 @@ async function sendMessage(text) {
       let timerCreated = false;
 
       await readChatStream(res, (evt) => {
+        resetIdleTimeout();
         if (evt.type === "delta" && typeof evt.text === "string") {
           streamedText += evt.text;
           typingBubble.textContent = streamedText;
@@ -255,7 +266,8 @@ async function sendMessage(text) {
     typingBubble.textContent = "Oops, something went wrong. Try again?";
     hasFinalized = true;
   } finally {
-    window.clearTimeout(timeoutId);
+    window.clearTimeout(idleTimeoutId);
+    window.clearTimeout(overallTimeoutId);
     if (activeController === controller) {
       activeController = null;
     }
