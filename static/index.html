@@ -17,6 +17,7 @@
         <span class="brand-tag">your friendly ai</span>
       </div>
       <div class="topbar-actions">
+        <button type="button" class="new-chat-btn" id="historyToggleBtn" aria-expanded="false" aria-controls="historyPanel">💬 History</button>
         <button type="button" class="new-chat-btn" id="timersToggleBtn" aria-expanded="false" aria-controls="timersPanel">⏰ Timers</button>
         <button type="button" class="new-chat-btn" id="emailToggleBtn" aria-expanded="false" aria-controls="emailPanel">✉️ Email</button>
         <button type="button" class="new-chat-btn" id="voiceToggleBtn" aria-pressed="false" title="Mute spoken replies" aria-label="Voice replies enabled">🔊</button>
@@ -25,6 +26,9 @@
         <button type="button" class="lang-btn" id="langBtn" title="Switch language" aria-label="Switch voice language, current: EN">EN</button>
       </div>
     </header>
+    <section class="timers-panel" id="historyPanel" hidden aria-label="Conversation history">
+      <ul class="timer-list" id="historyList" aria-label="Saved conversations"></ul>
+    </section>
     <section class="timers-panel" id="timersPanel" hidden aria-label="Timers">
       <form class="timer-form" id="timerForm">
         <input type="text" id="timerLabel" placeholder="Reminder label..." aria-label="Timer label" maxlength="120" required>

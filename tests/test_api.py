@@ -474,6 +474,8 @@ def test_index_has_accessible_controls():
     assert 'id="timersPanel"' in html
     assert 'id="voiceToggleBtn"' in html
     assert 'id="clearHistoryBtn"' in html
+    assert 'id="historyToggleBtn"' in html
+    assert 'id="historyPanel"' in html
     assert 'rel="icon"' in html
 
 
@@ -1278,3 +1280,31 @@ def test_anthropic_error_classification_on_chat_and_stream(monkeypatch):
     stream_body = stream_res.get_data(as_text=True)
     assert '"error": "upstream_auth_error"' in stream_body
     assert "sk-secret" not in stream_body
+
+
+def test_session_summaries_returns_only_requested_valid_sessions(tmp_path):
+    sess_app = app_module.create_app(
+        anthropic_client=SimpleNamespace(
+            messages=SimpleNamespace(create=lambda **_kw: fake_response())
+        ),
+        db_path=str(tmp_path / "summaries.db"),
+    )
+    client = sess_app.test_client()
+
+    assert client.post("/api/chat", json={"message": "First topic", "session_id": "s-one"}).status_code == 200
+    assert client.post("/api/chat", json={"message": "Secret other", "session_id": "s-other"}).status_code == 200
+
+    # Invalid input rejected
+    assert client.post("/api/sessions/summaries", json={"session_ids": "bad"}).status_code == 400
+    assert client.post("/api/sessions/summaries", json={"session_ids": ["bad/id"]}).status_code == 400
+    assert client.post("/api/sessions/summaries", json={"session_ids": [f"s{i}" for i in range(21)]}).status_code == 400
+
+    # Only returns requested session_ids (does not leak s-other)
+    res = client.post("/api/sessions/summaries", json={"session_ids": ["s-one", "s-missing"]})
+    assert res.status_code == 200
+    sessions = res.get_json()["sessions"]
+    assert len(sessions) == 1
+    assert sessions[0]["session_id"] == "s-one"
+    assert sessions[0]["preview"] == "First topic"
+    assert sessions[0]["message_count"] == 2
+    sess_app.config["DB_STORE"].close()

@@ -180,6 +180,51 @@ class SQLiteStore:
             for row in rows
         ]
 
+    def get_session_summaries(self, session_ids: list[str]) -> list[dict]:
+        """Return message count, latest timestamp, and first-user preview for given session_ids."""
+        if not session_ids:
+            return []
+        placeholders = ",".join("?" for _ in session_ids)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT
+                    m.session_id,
+                    COUNT(*) AS message_count,
+                    MAX(m.created_at) AS updated_at,
+                    COALESCE(
+                        (
+                            SELECT m2.content
+                            FROM messages m2
+                            WHERE m2.session_id = m.session_id AND m2.role = 'user'
+                            ORDER BY m2.id ASC
+                            LIMIT 1
+                        ),
+                        (
+                            SELECT m3.content
+                            FROM messages m3
+                            WHERE m3.session_id = m.session_id
+                            ORDER BY m3.id ASC
+                            LIMIT 1
+                        )
+                    ) AS preview
+                FROM messages m
+                WHERE m.session_id IN ({placeholders})
+                GROUP BY m.session_id
+                ORDER BY updated_at DESC
+                """,
+                list(session_ids),
+            ).fetchall()
+        return [
+            {
+                "session_id": row["session_id"],
+                "message_count": row["message_count"],
+                "updated_at": row["updated_at"],
+                "preview": (row["preview"] or "")[:80],
+            }
+            for row in rows
+        ]
+
     def create_timer(
         self,
         session_id: str,

@@ -8,6 +8,9 @@ const statusEl = document.getElementById("status");
 const voiceToggleBtn = document.getElementById("voiceToggleBtn");
 const clearHistoryBtn = document.getElementById("clearHistoryBtn");
 const newChatBtn = document.getElementById("newChatBtn");
+const historyToggleBtn = document.getElementById("historyToggleBtn");
+const historyPanel = document.getElementById("historyPanel");
+const historyListEl = document.getElementById("historyList");
 const timersToggleBtn = document.getElementById("timersToggleBtn");
 const timersPanel = document.getElementById("timersPanel");
 const timerForm = document.getElementById("timerForm");
@@ -22,6 +25,8 @@ const emailSubjectInput = document.getElementById("emailSubject");
 const emailBodyInput = document.getElementById("emailBody");
 
 const SESSION_STORAGE_KEY = "keerthi_session_id";
+const KNOWN_SESSIONS_KEY = "keerthi_known_sessions";
+const MAX_KNOWN_SESSIONS = 20;
 const VOICE_MUTED_KEY = "keerthi_voice_muted";
 const TIMER_POLL_INTERVAL_MS = 15000;
 
@@ -63,14 +68,43 @@ function createSessionId() {
   return `session-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+function loadKnownSessions() {
+  try {
+    const raw = window.localStorage.getItem(KNOWN_SESSIONS_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((id) => typeof id === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(id))
+      .slice(0, MAX_KNOWN_SESSIONS);
+  } catch (_err) {
+    return [];
+  }
+}
+
+function recordKnownSession(id) {
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) return;
+  const next = [id, ...loadKnownSessions().filter((s) => s !== id)].slice(
+    0,
+    MAX_KNOWN_SESSIONS,
+  );
+  try {
+    window.localStorage.setItem(KNOWN_SESSIONS_KEY, JSON.stringify(next));
+  } catch (_err) {
+    // Ignore localStorage restrictions
+  }
+}
+
 function loadOrCreateSessionId() {
   try {
-    const existing = window.sessionStorage.getItem(SESSION_STORAGE_KEY);
+    const existing =
+      window.localStorage.getItem(SESSION_STORAGE_KEY) ||
+      window.sessionStorage.getItem(SESSION_STORAGE_KEY);
     if (existing && /^[A-Za-z0-9_-]{1,64}$/.test(existing)) {
+      recordKnownSession(existing);
       return existing;
     }
   } catch (_err) {
-    // Ignore sessionStorage restrictions
+    // Ignore storage restrictions
   }
   const fresh = createSessionId();
   saveSessionId(fresh);
@@ -78,6 +112,12 @@ function loadOrCreateSessionId() {
 }
 
 function saveSessionId(id) {
+  recordKnownSession(id);
+  try {
+    window.localStorage.setItem(SESSION_STORAGE_KEY, id);
+  } catch (_err) {
+    // Ignore localStorage restrictions
+  }
   try {
     window.sessionStorage.setItem(SESSION_STORAGE_KEY, id);
   } catch (_err) {
@@ -87,10 +127,50 @@ function saveSessionId(id) {
 
 let sessionId = loadOrCreateSessionId();
 
+function appendInlineFormatted(parent, text) {
+  const parts = text.split(/(`[^`\n]+`)/g);
+  for (const part of parts) {
+    if (part.startsWith("`") && part.endsWith("`") && part.length >= 2) {
+      const code = document.createElement("code");
+      code.className = "msg-inline-code";
+      code.textContent = part.slice(1, -1);
+      parent.appendChild(code);
+    } else if (part) {
+      parent.appendChild(document.createTextNode(part));
+    }
+  }
+}
+
+function renderFormattedMessage(container, text) {
+  container.textContent = "";
+  const fenceRe = /```(?:[a-zA-Z0-9_+-]+)?\n([\s\S]*?)```/g;
+  let lastIndex = 0;
+  let match;
+  while ((match = fenceRe.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      appendInlineFormatted(container, text.slice(lastIndex, match.index));
+    }
+    const pre = document.createElement("pre");
+    pre.className = "msg-code-block";
+    const code = document.createElement("code");
+    code.textContent = match[1].replace(/\n$/, "");
+    pre.appendChild(code);
+    container.appendChild(pre);
+    lastIndex = fenceRe.lastIndex;
+  }
+  if (lastIndex < text.length) {
+    appendInlineFormatted(container, text.slice(lastIndex));
+  }
+}
+
 function addMessage(text, who) {
   const div = document.createElement("div");
   div.className = `msg msg-${who}`;
-  div.textContent = text;
+  if (who === "assistant") {
+    renderFormattedMessage(div, text);
+  } else {
+    div.textContent = text;
+  }
   chatEl.appendChild(div);
   chatEl.scrollTop = chatEl.scrollHeight;
 }
@@ -233,7 +313,7 @@ async function sendMessage(text) {
 
       const finalReply = streamReply || streamedText;
       if (finalReply) {
-        typingBubble.textContent = finalReply;
+        renderFormattedMessage(typingBubble, finalReply);
         hasFinalized = true;
         if (pendingDraft) {
           renderEmailConfirmationCard(pendingDraft);
@@ -251,7 +331,7 @@ async function sendMessage(text) {
 
     const data = await parseJsonSafe(res);
     if (data && data.reply) {
-      typingBubble.textContent = data.reply;
+      renderFormattedMessage(typingBubble, data.reply);
       hasFinalized = true;
       if (data.email_draft) {
         renderEmailConfirmationCard(data.email_draft);
@@ -419,6 +499,8 @@ voiceToggleBtn.addEventListener("click", () => {
 });
 
 function closePanels() {
+  historyPanel.hidden = true;
+  historyToggleBtn.setAttribute("aria-expanded", "false");
   timersPanel.hidden = true;
   timersToggleBtn.setAttribute("aria-expanded", "false");
   emailPanel.hidden = true;
@@ -609,6 +691,81 @@ async function pollFiredTimers() {
     // Ignore transient timer poll failures
   }
 }
+
+async function loadSessionHistory() {
+  historyListEl.textContent = "";
+  const ids = loadKnownSessions();
+  if (!ids.length) {
+    const empty = document.createElement("li");
+    empty.className = "timer-unit";
+    empty.textContent = "No saved conversations yet.";
+    historyListEl.appendChild(empty);
+    return;
+  }
+
+  try {
+    const res = await fetch("/api/sessions/summaries", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_ids: ids }),
+    });
+    const data = await parseJsonSafe(res);
+    const sessions = res.ok && data && Array.isArray(data.sessions) ? data.sessions : [];
+    if (!sessions.length) {
+      const empty = document.createElement("li");
+      empty.className = "timer-unit";
+      empty.textContent = "No saved conversations yet.";
+      historyListEl.appendChild(empty);
+      return;
+    }
+
+    for (const s of sessions) {
+      const li = document.createElement("li");
+      li.className = "timer-item";
+
+      const switchBtn = document.createElement("button");
+      switchBtn.type = "button";
+      switchBtn.className = "history-item-btn";
+      switchBtn.textContent = s.preview || "(empty conversation)";
+      switchBtn.title = s.preview || s.session_id;
+      switchBtn.addEventListener("click", async () => {
+        resetChatLog();
+        sessionId = s.session_id;
+        saveSessionId(sessionId);
+        statusEl.textContent = "";
+        await loadMessages();
+        await loadTimers();
+        textInput.focus();
+      });
+
+      const meta = document.createElement("span");
+      meta.className = "history-item-meta";
+      meta.textContent =
+        s.session_id === sessionId
+          ? `current · ${s.message_count}`
+          : `${s.message_count} msgs`;
+
+      li.appendChild(switchBtn);
+      li.appendChild(meta);
+      historyListEl.appendChild(li);
+    }
+  } catch (_err) {
+    const errLi = document.createElement("li");
+    errLi.className = "timer-unit";
+    errLi.textContent = "Could not load conversation history.";
+    historyListEl.appendChild(errLi);
+  }
+}
+
+historyToggleBtn.addEventListener("click", () => {
+  const shouldOpen = historyPanel.hidden;
+  closePanels();
+  if (shouldOpen) {
+    historyPanel.hidden = false;
+    historyToggleBtn.setAttribute("aria-expanded", "true");
+    loadSessionHistory();
+  }
+});
 
 timersToggleBtn.addEventListener("click", () => {
   const shouldOpen = timersPanel.hidden;

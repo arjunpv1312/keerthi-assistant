@@ -449,3 +449,32 @@ def delete_messages():
     _, active_sessions = get_stores()
     deleted = active_sessions.delete_session(session_id)
     return jsonify({"deleted": deleted})
+
+
+@chat_bp.route("/api/sessions/summaries", methods=["POST"])
+def session_summaries():
+    """Return persisted summaries only for caller-supplied valid session_ids."""
+    limit_response = enforce_read_rate_limit()
+    if limit_response is not None:
+        return limit_response
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not isinstance(data.get("session_ids"), list):
+        return jsonify({"error": "invalid session_ids"}), 400
+
+    raw_ids = data["session_ids"]
+    if len(raw_ids) > 20:
+        return jsonify({"error": "too many session_ids"}), 400
+
+    valid_ids = []
+    seen = set()
+    for raw_id in raw_ids:
+        sid, err = validate_session_id(raw_id)
+        if err is not None:
+            return err
+        if sid not in seen:
+            seen.add(sid)
+            valid_ids.append(sid)
+
+    active_db, _ = get_stores()
+    return jsonify({"sessions": active_db.get_session_summaries(valid_ids)})
