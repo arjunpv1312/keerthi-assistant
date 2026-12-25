@@ -12,6 +12,8 @@ Implemented in [db.py](../db.py) with index `idx_messages_session_id_id (session
 | content | Text (not null) | Message text |
 | created_at | Real (Unix timestamp) | Creation time |
 
+
+
 ## Timers (`timers` table)
 
 Implemented in [db.py](../db.py) with indexes `idx_timers_status_due (status, due_at)` and `idx_timers_session_status (session_id, status, due_at)`:
