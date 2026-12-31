@@ -37,8 +37,8 @@ const LANG_OPTIONS = [
   { code: "hi-IN", label: "HI" },
 ];
 const SPEECH_ERROR_MSG = "Didn't catch that, try again";
-const STREAM_IDLE_TIMEOUT_MS = 30000;
-const MAX_REQUEST_TIMEOUT_MS = 60000;
+const STREAM_IDLE_TIMEOUT_MS = 270000;
+const MAX_REQUEST_TIMEOUT_MS = 300000;
 const SpeechRecognition =
   window.SpeechRecognition || window.webkitSpeechRecognition;
 const speechSupported = Boolean(SpeechRecognition);

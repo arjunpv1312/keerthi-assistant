@@ -31,8 +31,8 @@ def parse_port_env(name: str, default: int = 5000) -> int:
 
 
 OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "llama3.2").strip() or "llama3.2"
-MAX_TOKENS = parse_int_env("OLLAMA_MAX_TOKENS", default=1024, min_val=1, max_val=8192)
-MAX_HISTORY = 20
+MAX_TOKENS = parse_int_env("OLLAMA_MAX_TOKENS", default=256, min_val=1, max_val=8192)
+MAX_HISTORY = 10
 MAX_MESSAGE_CHARS = 2000
 MAX_REQUEST_BYTES = 32 * 1024
 MAX_SESSIONS = 500

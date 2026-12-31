@@ -36,7 +36,8 @@ gunicorn -w 1 --threads 8 -b 127.0.0.1:5000 wsgi:application
 | `OLLAMA_URL` | `http://localhost:11434` | Local Ollama server URL |
 | `OLLAMA_MODEL` | `llama3.2` | Model name already pulled in Ollama |
 | `OLLAMA_TIMEOUT` | `120` | Ollama response timeout in seconds |
-| `OLLAMA_MAX_TOKENS` | `1024` | Maximum output tokens per reply (`1`–`8192`) |
+| `OLLAMA_KEEP_ALIVE` | `10m` | Keep the loaded model in memory between requests |
+| `OLLAMA_MAX_TOKENS` | `256` | Maximum output tokens per reply (`1`–`8192`) |
 | `FLASK_DEBUG` | `false` | Set `true` only for local development |
 | `HOST` | `127.0.0.1` | Bind address |
 | `PORT` | `5000` | Listen port (`1`–`65535`) |
@@ -69,6 +70,7 @@ node --check static/app.js
 ## Known Limits
 
 - Browser support determines whether voice recognition and synthesis work.
+- Ollama streams ordinary chat replies as they are generated, keeps the model warm for 10 minutes, and only receives function schemas for relevant timer/email requests. The UI allows up to five minutes for slow first loads or tool follow-ups.
 - Voice languages must be selected manually.
 - Email sending requires configuring `SMTP_HOST`, `SMTP_USER`, and `SMTP_PASSWORD` in `.env` (returns `503` otherwise).
 - Designed for local/single-instance use; no user authentication is built in.

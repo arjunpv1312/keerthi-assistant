@@ -17,6 +17,19 @@ class FakeResponse:
         return self._body
 
 
+class FakeStreamResponse(FakeResponse):
+    def __init__(self, status_code, lines):
+        super().__init__(status_code)
+        self.lines = lines
+        self.closed = False
+
+    def iter_lines(self, decode_unicode=False):
+        return iter(self.lines)
+
+    def close(self):
+        self.closed = True
+
+
 def test_unreachable_server_gives_friendly_error(monkeypatch):
     monkeypatch.setenv("OLLAMA_URL", "http://127.0.0.1:1")
 
@@ -117,3 +130,39 @@ def test_ollama_returns_tool_calls_even_without_text(monkeypatch):
         "content": "",
         "tool_calls": [tool_call],
     }
+
+
+def test_ollama_stream_yields_text_deltas_and_closes_response(monkeypatch):
+    seen = {}
+    response = FakeStreamResponse(
+        200,
+        [
+            '{"message":{"content":"Hello "},"done":false}',
+            '{"message":{"content":"there!"},"done":false}',
+            '{"message":{},"done":true}',
+        ],
+    )
+
+    def fake_post(url, json, timeout, stream):
+        seen["payload"] = json
+        seen["stream"] = stream
+        return response
+
+    monkeypatch.setattr(llm_provider.requests, "post", fake_post)
+    monkeypatch.setenv("OLLAMA_KEEP_ALIVE", "10m")
+
+    events = list(
+        llm_provider.ollama_chat_stream(
+            "system",
+            [{"role": "user", "content": "hi"}],
+        )
+    )
+
+    assert events == [
+        {"type": "delta", "text": "Hello "},
+        {"type": "delta", "text": "there!"},
+        {"type": "done", "content": "Hello there!"},
+    ]
+    assert seen["stream"] is True
+    assert seen["payload"]["keep_alive"] == "10m"
+    assert response.closed is True

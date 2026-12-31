@@ -1,4 +1,5 @@
 import json
+import re
 
 from flask import Blueprint, Response, current_app, jsonify, request, stream_with_context
 
@@ -55,6 +56,24 @@ OLLAMA_TOOLS = [
     }
     for tool in CHAT_TOOLS
 ]
+TIMER_INTENT = re.compile(r"\b(timer|remind(?:er)?|alarm)\b", re.IGNORECASE)
+EMAIL_INTENT = re.compile(
+    r"\b(draft|write|compose|prepare|send)\b.{0,30}\b(email|e-mail)\b"
+    r"|\b(email|e-mail)\b.{0,30}\b(draft|write|compose|prepare|send)\b",
+    re.IGNORECASE,
+)
+
+
+def _tools_for_message(message: str) -> list[dict]:
+    """Only send function schemas to Ollama when the user asks for that action."""
+    selected = []
+    for tool in OLLAMA_TOOLS:
+        name = tool["function"]["name"]
+        if name == "create_timer" and TIMER_INTENT.search(message):
+            selected.append(tool)
+        elif name == "prepare_email_draft" and EMAIL_INTENT.search(message):
+            selected.append(tool)
+    return selected
 
 
 def _parse_chat_payload(data):
@@ -175,13 +194,14 @@ def _process_tool_calls(active_db: SQLiteStore, session_id: str, tool_calls: lis
     return tool_results, prepared_draft, created_timers
 
 
-def _run_ollama_turn(active_db, session_id, request_messages):
+def _run_ollama_turn(active_db, session_id, request_messages, message):
     """Run one Ollama response, execute requested tools, and get a final reply."""
+    tools = _tools_for_message(message)
     completion = llm_provider.ollama_chat_completion(
-        SYSTEM_PROMPT,
-        request_messages,
+        system=SYSTEM_PROMPT,
+        messages=request_messages,
         max_tokens=MAX_TOKENS,
-        tools=OLLAMA_TOOLS,
+        tools=tools or None,
     )
     tool_calls = completion["tool_calls"]
     if not tool_calls:
@@ -200,10 +220,10 @@ def _run_ollama_turn(active_db, session_id, request_messages):
         *tool_results,
     ]
     followup = llm_provider.ollama_chat_completion(
-        SYSTEM_PROMPT,
-        followup_messages,
+        system=SYSTEM_PROMPT,
+        messages=followup_messages,
         max_tokens=MAX_TOKENS,
-        tools=OLLAMA_TOOLS,
+        tools=tools or None,
     )
     reply = " ".join(
         part.strip()
@@ -238,6 +258,7 @@ def chat():
             active_db,
             session_id,
             request_messages,
+            message,
         )
     except ProviderError as exc:
         current_app.logger.exception("Ollama chat request failed")
@@ -279,11 +300,52 @@ def chat_stream():
         active_sessions,
     ) = prepared
     logger = current_app.logger
-    try:
-        reply, prepared_draft, created_timers = _run_ollama_turn(
-            active_db,
+    tools = _tools_for_message(message)
+    if tools:
+        try:
+            reply, prepared_draft, created_timers = _run_ollama_turn(
+                active_db,
+                session_id,
+                request_messages,
+                message,
+            )
+        except ProviderError as exc:
+            logger.exception("Ollama streaming request failed")
+            return jsonify({"reply": str(exc), "error": "ollama_unavailable"}), 503
+        except Exception:
+            logger.exception("Unexpected Ollama streaming failure")
+            return jsonify(
+                {"reply": "Oops, my brain glitched. Try again?", "error": "upstream_error"}
+            ), 500
+
+        active_sessions.commit_turn(
             session_id,
-            request_messages,
+            message,
+            reply,
+            now=rt.time.monotonic(),
+            max_history=rt.MAX_HISTORY,
+            max_sessions=rt.MAX_SESSIONS,
+        )
+
+        def generate_tool_reply():
+            yield _sse_event({"type": "delta", "text": reply})
+            if prepared_draft is not None:
+                yield _sse_event({"type": "email_draft", "draft": prepared_draft})
+            for timer in created_timers:
+                yield _sse_event({"type": "timer_created", "timer": timer})
+            yield _sse_event({"type": "done", "reply": reply})
+
+        return Response(
+            stream_with_context(generate_tool_reply()),
+            mimetype="text/event-stream",
+            headers={"X-Accel-Buffering": "no"},
+        )
+
+    try:
+        ollama_events = llm_provider.ollama_chat_stream(
+            system=SYSTEM_PROMPT,
+            messages=request_messages,
+            max_tokens=MAX_TOKENS,
         )
     except ProviderError as exc:
         logger.exception("Ollama streaming request failed")
@@ -294,21 +356,34 @@ def chat_stream():
             {"reply": "Oops, my brain glitched. Try again?", "error": "upstream_error"}
         ), 500
 
-    active_sessions.commit_turn(
-        session_id,
-        message,
-        reply,
-        now=rt.time.monotonic(),
-        max_history=rt.MAX_HISTORY,
-        max_sessions=rt.MAX_SESSIONS,
-    )
-
     def generate():
-        yield _sse_event({"type": "delta", "text": reply})
-        if prepared_draft is not None:
-            yield _sse_event({"type": "email_draft", "draft": prepared_draft})
-        for timer in created_timers:
-            yield _sse_event({"type": "timer_created", "timer": timer})
+        reply = ""
+        try:
+            for event in ollama_events:
+                if event["type"] == "delta":
+                    reply += event["text"]
+                    yield _sse_event(event)
+                elif event["type"] == "done":
+                    reply = event["content"]
+        except ProviderError as exc:
+            logger.exception("Ollama streaming response failed")
+            yield _sse_event(
+                {
+                    "type": "error",
+                    "error": "ollama_unavailable",
+                    "reply": str(exc),
+                }
+            )
+            return
+
+        active_sessions.commit_turn(
+            session_id,
+            message,
+            reply,
+            now=rt.time.monotonic(),
+            max_history=rt.MAX_HISTORY,
+            max_sessions=rt.MAX_SESSIONS,
+        )
         yield _sse_event({"type": "done", "reply": reply})
 
     return Response(

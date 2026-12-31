@@ -8,6 +8,7 @@ import pytest
 os.environ.setdefault("KEERTHI_DB_PATH", ":memory:")
 
 import app as app_module
+from config import MAX_TOKENS
 from db import SQLiteStore, TimerWatcher
 import email_service
 import llm_provider
@@ -349,9 +350,33 @@ def test_system_prompt_and_role_cannot_be_overridden_by_payload(monkeypatch):
     assert "image analysis" not in index_html.lower()
 
 
+def test_chat_sends_only_relevant_tools_to_ollama(monkeypatch):
+    calls = []
+
+    def fake_completion(**kwargs):
+        calls.append(kwargs)
+        return fake_response()
+
+    monkeypatch.setattr(llm_provider, "ollama_chat_completion", fake_completion)
+    client = app_module.app.test_client()
+
+    assert client.post(
+        "/api/chat",
+        json={"message": "Hi", "session_id": "tool-selection-chat"},
+    ).status_code == 200
+    assert calls[0]["tools"] is None
+
+    assert client.post(
+        "/api/chat",
+        json={"message": "Set a timer for 5 minutes", "session_id": "tool-selection-timer"},
+    ).status_code == 200
+    assert [
+        tool["function"]["name"] for tool in calls[1]["tools"]
+    ] == ["create_timer"]
+
+
 def test_ollama_configuration_needs_no_api_key(monkeypatch):
-    assert app_module.OLLAMA_MODEL == "llama3.2"
-    assert app_module.MAX_TOKENS == 1024
+    assert MAX_TOKENS == 256
 
     client = app_module.create_app().test_client()
     res = client.post(
@@ -365,8 +390,14 @@ def test_ollama_configuration_needs_no_api_key(monkeypatch):
 def test_chat_stream_returns_one_reply_event_and_commits_history(monkeypatch):
     monkeypatch.setattr(
         llm_provider,
-        "ollama_chat_completion",
-        lambda **_kwargs: {"content": "Hey there!", "tool_calls": []},
+        "ollama_chat_stream",
+        lambda **_kwargs: iter(
+            [
+                {"type": "delta", "text": "Hey "},
+                {"type": "delta", "text": "there!"},
+                {"type": "done", "content": "Hey there!"},
+            ]
+        ),
     )
     test_client = app_module.create_app().test_client()
 
@@ -379,7 +410,8 @@ def test_chat_stream_returns_one_reply_event_and_commits_history(monkeypatch):
     assert res.headers.get("Cache-Control") == "no-store"
 
     body = res.get_data(as_text=True)
-    assert '{"type": "delta", "text": "Hey there!"}' in body
+    assert '{"type": "delta", "text": "Hey "}' in body
+    assert '{"type": "delta", "text": "there!"}' in body
     assert '{"type": "done", "reply": "Hey there!"}' in body
     assert app_module.histories["stream-ok"] == [
         {"role": "user", "content": "hi"},
@@ -389,7 +421,7 @@ def test_chat_stream_returns_one_reply_event_and_commits_history(monkeypatch):
     # Provider failures return a safe error response and do not commit a turn.
     monkeypatch.setattr(
         llm_provider,
-        "ollama_chat_completion",
+        "ollama_chat_stream",
         lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("internal detail")),
     )
     fail_res = test_client.post(
@@ -1029,9 +1061,9 @@ def test_chat_single_draft_per_turn_enforced_and_create_timer_tool(tmp_path, mon
     # Only 1 draft stored in SQLite; 2nd prepare_email_draft received an error tool_result
     drafts = client.get("/api/emails/drafts?session_id=multi-tool").get_json()["drafts"]
     assert len(drafts) == 1
-    tool_results = calls[1]["messages"][-1]["content"]
-    assert '"status": "error"' in tool_results[1]["content"]
-    assert "only one email draft per turn" in tool_results[1]["content"]
+    tool_result = calls[1]["messages"][-2]["content"]
+    assert '"status": "error"' in tool_result
+    assert "only one email draft per turn" in tool_result
 
     timers = client.get("/api/timers?session_id=multi-tool").get_json()["timers"]
     assert [t["label"] for t in timers] == ["Stretch"]
@@ -1150,6 +1182,13 @@ def test_ollama_provider_errors_are_friendly_on_chat_and_stream(monkeypatch):
         "error": "ollama_unavailable",
     }
 
+    monkeypatch.setattr(
+        llm_provider,
+        "ollama_chat_stream",
+        lambda **_kwargs: (_ for _ in ()).throw(
+            llm_provider.ProviderError("Ollama isn't running. Start it and try again.")
+        ),
+    )
     stream_res = client.post(
         "/api/chat/stream",
         json={"message": "hi", "session_id": "err-class-stream"},
