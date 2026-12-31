@@ -2,27 +2,20 @@ import atexit
 import os
 import re
 import sys
-import threading
 import time
 import uuid
 
-import anthropic
 from flask import Flask, current_app, g, jsonify, request, send_from_directory
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from config import (
-    ANTHROPIC_TIMEOUT_SECONDS,
-    ANTHROPIC_VERSION,
     DB_PATH,
-    DEFAULT_MODEL,
     EMAIL_DRAFT_TTL_SECONDS,
     MAX_DRAFT_CONFIRM_ATTEMPTS,
     MAX_HISTORY,
     MAX_RATE_LIMIT_KEYS,
     MAX_REQUEST_BYTES,
     MAX_SESSIONS,
-    MAX_TOKENS,
-    MODEL,
     RATE_LIMIT_MAX_REQUESTS,
     RATE_LIMIT_WINDOW_SECONDS,
     READ_RATE_LIMIT_MAX_REQUESTS,
@@ -40,23 +33,6 @@ from routes import chat_bp, emails_bp, timers_bp
 from stores import SessionStore, SlidingWindowRateLimiter
 
 
-def _build_anthropic_client(api_key: str | None = None):
-    """Create an Anthropic client if an API key is available, otherwise return None."""
-    resolved_key = (
-        api_key if api_key is not None else os.environ.get("ANTHROPIC_API_KEY", "")
-    ).strip()
-    if not resolved_key:
-        return None
-    return anthropic.Anthropic(
-        api_key=resolved_key,
-        timeout=float(ANTHROPIC_TIMEOUT_SECONDS),
-        max_retries=2,
-        default_headers={"anthropic-version": ANTHROPIC_VERSION},
-    )
-
-
-client = _build_anthropic_client()
-client_lock = threading.Lock()
 db_store = SQLiteStore(DB_PATH)
 atexit.register(db_store.close)
 session_store = SessionStore(
@@ -85,18 +61,6 @@ def _assign_request_id():
     """Assign a validated incoming X-Request-ID or generate a fresh trace ID."""
     incoming = request.headers.get("X-Request-ID", "").strip()
     g.request_id = incoming if REQUEST_ID_RE.fullmatch(incoming) else uuid.uuid4().hex[:16]
-
-
-def _get_anthropic_client():
-    """Return the module Anthropic client, lazily initializing if needed."""
-    global client
-    if client is not None:
-        return client
-
-    with client_lock:
-        if client is None:
-            client = _build_anthropic_client()
-        return client
 
 
 def _add_security_headers(response):
@@ -165,8 +129,6 @@ def health():
 
 
 def create_app(
-    anthropic_client=None,
-    model: str | None = None,
     db_path: str | None = None,
     email_sender=None,
     trust_proxy_hops: int | None = None,
@@ -176,11 +138,7 @@ def create_app(
     flask_app.config["RUNTIME_MODULE"] = sys.modules[__name__]
     flask_app.config["MAX_CONTENT_LENGTH"] = MAX_REQUEST_BYTES
     flask_app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 300
-    flask_app.config["ANTHROPIC_CLIENT"] = anthropic_client
     flask_app.config["EMAIL_SENDER"] = email_sender
-    flask_app.config["ANTHROPIC_MODEL"] = (
-        model.strip() if isinstance(model, str) and model.strip() else None
-    )
 
     hops = (
         TRUST_PROXY_HOPS
@@ -224,8 +182,6 @@ app = create_app()
 
 
 if __name__ == "__main__":
-    if not os.environ.get("ANTHROPIC_API_KEY", "").strip():
-        raise RuntimeError("ANTHROPIC_API_KEY missing in environment or .env")
     watcher = TimerWatcher(
         db_store,
         interval_seconds=TIMER_CHECK_INTERVAL_SECONDS,

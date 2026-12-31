@@ -31,14 +31,6 @@ def get_stores():
     return active_db, active_sessions
 
 
-def get_anthropic_client():
-    """Return an explicitly injected client or the runtime's lazy client."""
-    injected = current_app.config.get("ANTHROPIC_CLIENT")
-    if injected is not None:
-        return injected
-    return get_runtime()._get_anthropic_client()
-
-
 def validate_session_id(raw_session_id):
     """Validate and normalize session_id, returning (session_id, error_response)."""
     if not isinstance(raw_session_id, str):

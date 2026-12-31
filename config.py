@@ -30,17 +30,8 @@ def parse_port_env(name: str, default: int = 5000) -> int:
     return parse_int_env(name, default=default, min_val=1, max_val=65535)
 
 
-DEFAULT_MODEL = "claude-opus-5-5"
-MODEL = os.environ.get("ANTHROPIC_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL
-DEFAULT_ANTHROPIC_VERSION = "2026-10-21"
-ANTHROPIC_VERSION = (
-    os.environ.get("ANTHROPIC_VERSION", DEFAULT_ANTHROPIC_VERSION).strip()
-    or DEFAULT_ANTHROPIC_VERSION
-)
-MAX_TOKENS = parse_int_env("ANTHROPIC_MAX_TOKENS", default=1024, min_val=1, max_val=8192)
-ANTHROPIC_TIMEOUT_SECONDS = parse_int_env(
-    "ANTHROPIC_TIMEOUT_SECONDS", default=45, min_val=5, max_val=120
-)
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "llama3.2").strip() or "llama3.2"
+MAX_TOKENS = parse_int_env("OLLAMA_MAX_TOKENS", default=1024, min_val=1, max_val=8192)
 MAX_HISTORY = 20
 MAX_MESSAGE_CHARS = 2000
 MAX_REQUEST_BYTES = 32 * 1024

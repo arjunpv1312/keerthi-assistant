@@ -1,6 +1,6 @@
 # Keerthi Assistant
 
-Keerthi is a local Flask chat app that streams replies from Anthropic's Claude API, persists chat history and timers in SQLite, and uses browser speech recognition and speech synthesis for voice input and spoken replies.
+Keerthi is a local Flask chat app that uses an Ollama model running on your computer, persists chat history and timers in SQLite, and uses browser speech recognition and speech synthesis for voice input and spoken replies.
 
 ## Setup
 
@@ -12,7 +12,7 @@ copy .env.example .env
 python app.py
 ```
 
-Set `ANTHROPIC_API_KEY` in `.env`, then open http://127.0.0.1:5000 in Chrome or Edge.
+Install Ollama, download the configured model with `ollama pull llama3.2`, and start the Ollama app/server. Then run Keerthi and open http://127.0.0.1:5000 in Chrome or Edge. Chat runs locally without an API key or Anthropic account.
 
 ### Production WSGI Startup
 
@@ -32,12 +32,11 @@ gunicorn -w 1 --threads 8 -b 127.0.0.1:5000 wsgi:application
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `ANTHROPIC_API_KEY` | *(required)* | Anthropic API key used when running the server |
-| `ANTHROPIC_MODEL` | `claude-opus-5-5` | Claude model ID |
-| `ANTHROPIC_VERSION` | `2026-10-21` | `anthropic-version` API header |
-| `ANTHROPIC_MAX_TOKENS` | `1024` | Max output tokens per reply (`1`–`8192`) |
-| `ANTHROPIC_TIMEOUT_SECONDS` | `45` | Anthropic API request timeout in seconds (`5`–`120`) |
 | `KEERTHI_DB_PATH` | `keerthi.db` | Path to the SQLite database file (`:memory:` supported) |
+| `OLLAMA_URL` | `http://localhost:11434` | Local Ollama server URL |
+| `OLLAMA_MODEL` | `llama3.2` | Model name already pulled in Ollama |
+| `OLLAMA_TIMEOUT` | `120` | Ollama response timeout in seconds |
+| `OLLAMA_MAX_TOKENS` | `1024` | Maximum output tokens per reply (`1`–`8192`) |
 | `FLASK_DEBUG` | `false` | Set `true` only for local development |
 | `HOST` | `127.0.0.1` | Bind address |
 | `PORT` | `5000` | Listen port (`1`–`65535`) |
@@ -61,7 +60,7 @@ node --check static/app.js
 
 - Streaming chat via `POST /api/chat/stream` (SSE with idle-timeout reset) and JSON chat via `POST /api/chat` with `session_id` validation, 32 KB request cap, separate write/read rate limits, `X-Request-ID` tracing, and HTTP security headers
 - Persistent SQLite storage (`db.py`) for conversation turns (`GET/DELETE /api/messages`, `POST /api/sessions/summaries`), session-scoped timers (`GET/POST /api/timers`, `DELETE /api/timers/<id>`, `POST /api/timers/poll`), and confirmed email drafts (`GET /api/emails/drafts`, `POST /api/emails/draft`, `POST /api/emails/confirm`, `DELETE /api/emails/drafts/<id>`)
-- AI tools for `create_timer` (chat/voice timer creation) and draft-only `prepare_email_draft` with single-use SHA-256-hashed confirmation tokens (`email_service.py`); emails are never sent without explicit user confirmation in the UI
+- Ollama function tools for `create_timer` (chat/voice timer creation) and draft-only `prepare_email_draft` with single-use SHA-256-hashed confirmation tokens (`email_service.py`); emails are never sent without explicit user confirmation in the UI
 - Thread-safe, LRU- and TTL-bounded in-memory session cache (`stores.py`) hydrated from SQLite across restarts
 - Browser voice input (click-to-toggle), spoken reply mute toggle (`🔊`/`🔇`), and speech output across English, Malayalam, Tamil, and Hindi
 - Client-scoped `💬 History` conversation switcher, `Clear` history button, XSS-safe fenced/inline code-block rendering, accessible WCAG AA UI, and mobile `100dvh` layout

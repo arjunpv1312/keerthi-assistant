@@ -1,6 +1,5 @@
 import json
 
-import anthropic
 from flask import Blueprint, Response, current_app, jsonify, request, stream_with_context
 
 from config import (
@@ -11,12 +10,13 @@ from config import (
 )
 from db import SQLiteStore
 from email_service import EMAIL_TOOL_SCHEMA
+import llm_provider
+from llm_provider import ProviderError
 from routes.common import (
     create_draft_record,
     create_timer_record,
     enforce_read_rate_limit,
     enforce_write_rate_limit,
-    get_anthropic_client,
     get_runtime,
     get_stores,
     validate_session_id,
@@ -44,6 +44,17 @@ TIMER_TOOL_SCHEMA = {
     },
 }
 CHAT_TOOLS = [EMAIL_TOOL_SCHEMA, TIMER_TOOL_SCHEMA]
+OLLAMA_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": tool["name"],
+            "description": tool["description"],
+            "parameters": tool["input_schema"],
+        },
+    }
+    for tool in CHAT_TOOLS
+]
 
 
 def _parse_chat_payload(data):
@@ -79,21 +90,7 @@ def _prepare_chat_request():
         return None, error_response
     message, session_id = parsed
 
-    anthropic_client = get_anthropic_client()
-    if anthropic_client is None:
-        current_app.logger.error("ANTHROPIC_API_KEY is not configured")
-        return None, (
-            jsonify(
-                {
-                    "reply": "Assistant is not configured yet.",
-                    "error": "service_unavailable",
-                }
-            ),
-            503,
-        )
-
     rt = get_runtime()
-    model_name = current_app.config.get("ANTHROPIC_MODEL") or rt.MODEL
     active_db, active_sessions = get_stores()
     request_messages = active_sessions.get_snapshot(
         session_id,
@@ -107,145 +104,120 @@ def _prepare_chat_request():
         rt,
         session_id,
         message,
-        anthropic_client,
-        model_name,
         request_messages,
         active_db,
         active_sessions,
     ), None
 
 
-def _extract_text(content_blocks) -> str:
-    return "".join(
-        block.text
-        for block in content_blocks
-        if getattr(block, "type", None) == "text"
-    )
-
-
-def _tool_error_result(tool_use_id: str, message: str) -> dict:
+def _tool_error_result(message: str) -> dict:
     return {
-        "type": "tool_result",
-        "tool_use_id": tool_use_id,
-        "is_error": True,
-        "content": json.dumps({"status": "error", "error": message}),
+        "status": "error",
+        "error": message,
     }
 
 
-def _process_tool_calls(active_db: SQLiteStore, session_id: str, content_blocks):
-    """Execute bounded tool calls without exposing confirm_token to the LLM."""
-    tool_blocks = [
-        b for b in content_blocks if getattr(b, "type", None) == "tool_use"
-    ]
-    if not tool_blocks:
-        return None, None, None, []
-
-    assistant_content = []
-    for block in content_blocks:
-        btype = getattr(block, "type", None)
-        if btype == "text":
-            assistant_content.append({"type": "text", "text": block.text})
-        elif btype == "tool_use":
-            assistant_content.append(
-                {
-                    "type": "tool_use",
-                    "id": block.id,
-                    "name": block.name,
-                    "input": block.input,
-                }
-            )
-
+def _process_tool_calls(active_db: SQLiteStore, session_id: str, tool_calls: list[dict]):
+    """Run Ollama function calls; confirmation tokens never go back to the model."""
     tool_results = []
     prepared_draft = None
     created_timers = []
-    for block in tool_blocks:
-        if block.name == "prepare_email_draft":
-            if prepared_draft is not None:
-                tool_results.append(
-                    _tool_error_result(block.id, "only one email draft per turn is allowed")
-                )
-                continue
-            draft_with_token, err_info = create_draft_record(
-                active_db, session_id, block.input
-            )
-            if err_info is not None:
-                tool_results.append(_tool_error_result(block.id, err_info[0]))
-            else:
-                prepared_draft = draft_with_token
-                tool_results.append(
-                    {
-                        "type": "tool_result",
-                        "tool_use_id": block.id,
-                        "content": json.dumps(
-                            {
-                                "status": "draft_prepared",
-                                "draft_id": draft_with_token["id"],
-                                "to": draft_with_token["recipient"],
-                                "subject": draft_with_token["subject"],
-                                "note": "Draft awaiting explicit user confirmation in the UI. Never claim it was sent.",
-                            }
-                        ),
-                    }
-                )
-        elif block.name == "create_timer":
-            if len(created_timers) >= MAX_TOOL_TIMERS_PER_TURN:
-                tool_results.append(
-                    _tool_error_result(block.id, "too many timers created in one turn")
-                )
-                continue
-            timer, err_info = create_timer_record(active_db, session_id, block.input)
-            if err_info is not None:
-                tool_results.append(_tool_error_result(block.id, err_info[0]))
-            else:
-                created_timers.append(timer)
-                tool_results.append(
-                    {
-                        "type": "tool_result",
-                        "tool_use_id": block.id,
-                        "content": json.dumps(
-                            {
-                                "status": "timer_created",
-                                "timer_id": timer["id"],
-                                "label": timer["label"],
-                                "due_at": timer["due_at"],
-                            }
-                        ),
-                    }
-                )
-        else:
-            tool_results.append(_tool_error_result(block.id, "unsupported tool"))
+    for tool_call in tool_calls:
+        function = tool_call.get("function") or {}
+        name = function.get("name")
+        arguments = function.get("arguments") or {}
+        result = None
 
-    return assistant_content, tool_results, prepared_draft, created_timers
+        if name == "prepare_email_draft":
+            if prepared_draft is not None:
+                result = _tool_error_result("only one email draft per turn is allowed")
+            else:
+                draft_with_token, err_info = create_draft_record(
+                    active_db, session_id, arguments
+                )
+                if err_info is not None:
+                    result = _tool_error_result(err_info[0])
+                else:
+                    prepared_draft = draft_with_token
+                    result = {
+                        "status": "draft_prepared",
+                        "draft_id": draft_with_token["id"],
+                        "to": draft_with_token["recipient"],
+                        "subject": draft_with_token["subject"],
+                        "note": "Draft awaiting explicit user confirmation in the UI. Never claim it was sent.",
+                    }
+        elif name == "create_timer":
+            if len(created_timers) >= MAX_TOOL_TIMERS_PER_TURN:
+                result = _tool_error_result("too many timers created in one turn")
+            else:
+                timer, err_info = create_timer_record(active_db, session_id, arguments)
+                if err_info is not None:
+                    result = _tool_error_result(err_info[0])
+                else:
+                    created_timers.append(timer)
+                    result = {
+                        "status": "timer_created",
+                        "timer_id": timer["id"],
+                        "label": timer["label"],
+                        "due_at": timer["due_at"],
+                    }
+        else:
+            result = _tool_error_result("unsupported tool")
+
+        tool_results.append(
+            {
+                "role": "tool",
+                "tool_name": name or "unknown",
+                "content": json.dumps(result),
+            }
+        )
+
+    return tool_results, prepared_draft, created_timers
+
+
+def _run_ollama_turn(active_db, session_id, request_messages):
+    """Run one Ollama response, execute requested tools, and get a final reply."""
+    completion = llm_provider.ollama_chat_completion(
+        SYSTEM_PROMPT,
+        request_messages,
+        max_tokens=MAX_TOKENS,
+        tools=OLLAMA_TOOLS,
+    )
+    tool_calls = completion["tool_calls"]
+    if not tool_calls:
+        return completion["content"], None, []
+
+    tool_results, prepared_draft, created_timers = _process_tool_calls(
+        active_db, session_id, tool_calls
+    )
+    followup_messages = [
+        *request_messages,
+        {
+            "role": "assistant",
+            "content": completion["content"],
+            "tool_calls": tool_calls,
+        },
+        *tool_results,
+    ]
+    followup = llm_provider.ollama_chat_completion(
+        SYSTEM_PROMPT,
+        followup_messages,
+        max_tokens=MAX_TOKENS,
+        tools=OLLAMA_TOOLS,
+    )
+    reply = " ".join(
+        part.strip()
+        for part in (completion["content"], followup["content"])
+        if part.strip()
+    )
+    if not reply:
+        reply = "Done! Check below for the details."
+    return reply, prepared_draft, created_timers
 
 
 def _sse_event(payload: dict) -> str:
     """Format a dictionary as an SSE data frame."""
     return f"data: {json.dumps(payload)}\n\n"
-
-
-def _classify_anthropic_error(exc: Exception) -> tuple[int, str, str]:
-    """Map Anthropic SDK exceptions to safe HTTP statuses, error codes, and user replies."""
-    if isinstance(exc, anthropic.APITimeoutError):
-        return 504, "upstream_timeout", "That took too long—want to try again?"
-    if isinstance(exc, anthropic.RateLimitError):
-        return (
-            429,
-            "upstream_rate_limit",
-            "I'm getting too many requests right now—try again in a moment.",
-        )
-    if isinstance(exc, (anthropic.AuthenticationError, anthropic.PermissionDeniedError)):
-        return (
-            502,
-            "upstream_auth_error",
-            "API authentication failed. Check ANTHROPIC_API_KEY in .env.",
-        )
-    if isinstance(exc, (anthropic.BadRequestError, anthropic.NotFoundError)):
-        return (
-            502,
-            "upstream_bad_request",
-            "Model or request was rejected by the AI provider. Check ANTHROPIC_MODEL and ANTHROPIC_VERSION in .env.",
-        )
-    return 500, "upstream_error", "Oops, my brain glitched. Try again?"
 
 
 @chat_bp.route("/api/chat", methods=["POST"])
@@ -257,46 +229,24 @@ def chat():
         rt,
         session_id,
         message,
-        anthropic_client,
-        model_name,
         request_messages,
         active_db,
         active_sessions,
     ) = prepared
-
-    prepared_draft = None
-    created_timers = []
     try:
-        response = anthropic_client.messages.create(
-            model=model_name,
-            max_tokens=MAX_TOKENS,
-            system=SYSTEM_PROMPT,
-            messages=request_messages,
-            tools=CHAT_TOOLS,
+        reply, prepared_draft, created_timers = _run_ollama_turn(
+            active_db,
+            session_id,
+            request_messages,
         )
-        assistant_content, tool_results, prepared_draft, created_timers = _process_tool_calls(
-            active_db, session_id, response.content
-        )
-        if tool_results is not None:
-            followup = anthropic_client.messages.create(
-                model=model_name,
-                max_tokens=MAX_TOKENS,
-                system=SYSTEM_PROMPT,
-                messages=[
-                    *request_messages,
-                    {"role": "assistant", "content": assistant_content},
-                    {"role": "user", "content": tool_results},
-                ],
-            )
-            reply = _extract_text(followup.content).strip() or (
-                "Done! Check below for the details."
-            )
-        else:
-            reply = _extract_text(response.content).strip() or "Hmm, not sure what to say."
-    except Exception as exc:
-        current_app.logger.exception("Claude API call failed")
-        status_code, err_code, reply_text = _classify_anthropic_error(exc)
-        return jsonify({"reply": reply_text, "error": err_code}), status_code
+    except ProviderError as exc:
+        current_app.logger.exception("Ollama chat request failed")
+        return jsonify({"reply": str(exc), "error": "ollama_unavailable"}), 503
+    except Exception:
+        current_app.logger.exception("Unexpected Ollama chat failure")
+        return jsonify(
+            {"reply": "Oops, my brain glitched. Try again?", "error": "upstream_error"}
+        ), 500
 
     active_sessions.commit_turn(
         session_id,
@@ -324,87 +274,41 @@ def chat_stream():
         rt,
         session_id,
         message,
-        anthropic_client,
-        model_name,
         request_messages,
         active_db,
         active_sessions,
     ) = prepared
     logger = current_app.logger
+    try:
+        reply, prepared_draft, created_timers = _run_ollama_turn(
+            active_db,
+            session_id,
+            request_messages,
+        )
+    except ProviderError as exc:
+        logger.exception("Ollama streaming request failed")
+        return jsonify({"reply": str(exc), "error": "ollama_unavailable"}), 503
+    except Exception:
+        logger.exception("Unexpected Ollama streaming failure")
+        return jsonify(
+            {"reply": "Oops, my brain glitched. Try again?", "error": "upstream_error"}
+        ), 500
+
+    active_sessions.commit_turn(
+        session_id,
+        message,
+        reply,
+        now=rt.time.monotonic(),
+        max_history=rt.MAX_HISTORY,
+        max_sessions=rt.MAX_SESSIONS,
+    )
 
     def generate():
-        chunks = []
-        try:
-            with anthropic_client.messages.stream(
-                model=model_name,
-                max_tokens=MAX_TOKENS,
-                system=SYSTEM_PROMPT,
-                messages=request_messages,
-                tools=CHAT_TOOLS,
-            ) as stream:
-                for text_chunk in stream.text_stream:
-                    if text_chunk:
-                        chunks.append(text_chunk)
-                        yield _sse_event({"type": "delta", "text": text_chunk})
-                get_final = getattr(stream, "get_final_message", None)
-                final_message = get_final() if callable(get_final) else None
-
-            if final_message is not None:
-                (
-                    assistant_content,
-                    tool_results,
-                    prepared_draft,
-                    created_timers,
-                ) = _process_tool_calls(active_db, session_id, final_message.content)
-                if prepared_draft is not None:
-                    yield _sse_event({"type": "email_draft", "draft": prepared_draft})
-                for timer in created_timers:
-                    yield _sse_event({"type": "timer_created", "timer": timer})
-                if tool_results is not None:
-                    need_space = bool(
-                        chunks and not chunks[-1].endswith((" ", "\n", "\t"))
-                    )
-                    with anthropic_client.messages.stream(
-                        model=model_name,
-                        max_tokens=MAX_TOKENS,
-                        system=SYSTEM_PROMPT,
-                        messages=[
-                            *request_messages,
-                            {"role": "assistant", "content": assistant_content},
-                            {"role": "user", "content": tool_results},
-                        ],
-                    ) as followup_stream:
-                        for text_chunk in followup_stream.text_stream:
-                            if text_chunk:
-                                if need_space and not text_chunk[0].isspace():
-                                    text_chunk = " " + text_chunk
-                                need_space = False
-                                chunks.append(text_chunk)
-                                yield _sse_event({"type": "delta", "text": text_chunk})
-        except GeneratorExit:
-            logger.debug("SSE client disconnected before stream completion")
-            return
-        except Exception as exc:
-            logger.exception("Claude streaming API call failed")
-            _status_code, err_code, reply_text = _classify_anthropic_error(exc)
-            yield _sse_event(
-                {
-                    "type": "error",
-                    "error": err_code,
-                    "reply": reply_text,
-                }
-            )
-            return
-
-        reply = "".join(chunks).strip() or "Hmm, not sure what to say."
-        active_sessions.commit_turn(
-            session_id,
-            message,
-            reply,
-            now=rt.time.monotonic(),
-            max_history=rt.MAX_HISTORY,
-            max_sessions=rt.MAX_SESSIONS,
-        )
+        yield _sse_event({"type": "delta", "text": reply})
+        if prepared_draft is not None:
+            yield _sse_event({"type": "email_draft", "draft": prepared_draft})
+        for timer in created_timers:
+            yield _sse_event({"type": "timer_created", "timer": timer})
         yield _sse_event({"type": "done", "reply": reply})
 
     return Response(

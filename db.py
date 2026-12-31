@@ -3,59 +3,9 @@ import os
 import sqlite3
 import threading
 import time
-from contextlib import closing
-from datetime import datetime, timezone
 
 
 CURRENT_SCHEMA_VERSION = 1
-
-
-def init_db(path: str) -> None:
-    """Create the simple chat-message table used by the Phase 2A helpers."""
-    with closing(sqlite3.connect(path)) as conn:
-        with conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS messages (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    session_id TEXT NOT NULL,
-                    role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
-                    content TEXT NOT NULL,
-                    created_at TEXT NOT NULL
-                )
-                """
-            )
-
-
-def add_message(path: str, session_id: str, role: str, content: str) -> None:
-    """Append one chat message and store its UTC creation time."""
-    created_at = datetime.now(timezone.utc).isoformat()
-    with closing(sqlite3.connect(path)) as conn:
-        with conn:
-            conn.execute(
-                "INSERT INTO messages (session_id, role, content, created_at) VALUES (?, ?, ?, ?)",
-                (session_id, role, content, created_at),
-            )
-
-
-def get_messages(path: str, session_id: str, limit: int) -> list[dict[str, str]]:
-    """Return the last limit messages for one session, oldest first."""
-    with closing(sqlite3.connect(path)) as conn:
-        rows = conn.execute(
-            """
-            SELECT role, content
-            FROM (
-                SELECT id, role, content
-                FROM messages
-                WHERE session_id = ?
-                ORDER BY id DESC
-                LIMIT ?
-            )
-            ORDER BY id ASC
-            """,
-            (session_id, limit),
-        ).fetchall()
-    return [{"role": row[0], "content": row[1]} for row in rows]
 
 
 class SQLiteStore:

@@ -3,22 +3,25 @@ import os
 import sqlite3
 from types import SimpleNamespace
 
-import anthropic
-import httpx2
 import pytest
 
-os.environ.setdefault("ANTHROPIC_API_KEY", "test-only-not-a-real-key")
 os.environ.setdefault("KEERTHI_DB_PATH", ":memory:")
 
 import app as app_module
 from db import SQLiteStore, TimerWatcher
 import email_service
+import llm_provider
 from stores import SessionStore
 
 
 @pytest.fixture(autouse=True)
-def reset_in_memory_state():
+def reset_in_memory_state(monkeypatch):
     """Keep tests isolated by resetting session, database, and rate-limit stores."""
+    monkeypatch.setattr(
+        llm_provider,
+        "ollama_chat_completion",
+        lambda **_kwargs: {"content": "hello", "tool_calls": []},
+    )
     app_module.histories.clear()
     app_module.session_last_access.clear()
     app_module.rate_limit_buckets.clear()
@@ -33,9 +36,7 @@ def reset_in_memory_state():
 
 
 def fake_response():
-    return SimpleNamespace(
-        content=[SimpleNamespace(type="text", text="hello")]
-    )
+    return {"content": "hello", "tool_calls": []}
 
 
 def test_health():
@@ -73,7 +74,7 @@ def test_normal_message(monkeypatch):
         calls.append({**kwargs, "messages": list(kwargs["messages"])})
         return fake_response()
 
-    monkeypatch.setattr(app_module.client.messages, "create", fake_create)
+    monkeypatch.setattr(llm_provider, "ollama_chat_completion", fake_create)
     app_module.histories.clear()
     client = app_module.app.test_client()
     response = client.post(
@@ -88,8 +89,8 @@ def test_normal_message(monkeypatch):
 
 def test_history_is_capped(monkeypatch):
     monkeypatch.setattr(
-        app_module.client.messages,
-        "create",
+        llm_provider,
+        "ollama_chat_completion",
         lambda **kwargs: fake_response(),
     )
     app_module.histories.clear()
@@ -109,7 +110,7 @@ def test_failed_api_call_returns_500_and_clears_history(monkeypatch):
     def fake_create(**kwargs):
         raise RuntimeError("test failure")
 
-    monkeypatch.setattr(app_module.client.messages, "create", fake_create)
+    monkeypatch.setattr(llm_provider, "ollama_chat_completion", fake_create)
     app_module.histories.clear()
     client = app_module.app.test_client()
     response = client.post(
@@ -191,8 +192,8 @@ def test_invalid_or_missing_session_id_returns_400():
 
 def test_failed_api_call_preserves_prior_history(monkeypatch):
     monkeypatch.setattr(
-        app_module.client.messages,
-        "create",
+        llm_provider,
+        "ollama_chat_completion",
         lambda **kwargs: fake_response(),
     )
     app_module.histories.clear()
@@ -205,7 +206,7 @@ def test_failed_api_call_preserves_prior_history(monkeypatch):
     def fail_create(**kwargs):
         raise RuntimeError("transient error")
 
-    monkeypatch.setattr(app_module.client.messages, "create", fail_create)
+    monkeypatch.setattr(llm_provider, "ollama_chat_completion", fail_create)
     fail_res = client.post("/api/chat", json={"message": "second", "session_id": "preserve-test"})
     assert fail_res.status_code == 500
     assert app_module.histories["preserve-test"] == [
@@ -216,8 +217,8 @@ def test_failed_api_call_preserves_prior_history(monkeypatch):
 
 def test_session_store_lru_eviction_and_ttl(monkeypatch):
     monkeypatch.setattr(
-        app_module.client.messages,
-        "create",
+        llm_provider,
+        "ollama_chat_completion",
         lambda **kwargs: fake_response(),
     )
     monkeypatch.setattr(app_module, "MAX_SESSIONS", 2)
@@ -246,8 +247,8 @@ def test_session_store_lru_eviction_and_ttl(monkeypatch):
 
 def test_concurrent_requests_preserve_valid_turns(monkeypatch):
     monkeypatch.setattr(
-        app_module.client.messages,
-        "create",
+        llm_provider,
+        "ollama_chat_completion",
         lambda **kwargs: fake_response(),
     )
     app_module.histories.clear()
@@ -272,8 +273,8 @@ def test_concurrent_requests_preserve_valid_turns(monkeypatch):
 
 def test_rate_limit_enforced_with_retry_after_and_window_reset(monkeypatch):
     monkeypatch.setattr(
-        app_module.client.messages,
-        "create",
+        llm_provider,
+        "ollama_chat_completion",
         lambda **kwargs: fake_response(),
     )
     monkeypatch.setattr(app_module, "RATE_LIMIT_MAX_REQUESTS", 3)
@@ -324,7 +325,7 @@ def test_system_prompt_and_role_cannot_be_overridden_by_payload(monkeypatch):
         captured.append(kwargs)
         return fake_response()
 
-    monkeypatch.setattr(app_module.client.messages, "create", fake_create)
+    monkeypatch.setattr(llm_provider, "ollama_chat_completion", fake_create)
     client = app_module.app.test_client()
     response = client.post(
         "/api/chat",
@@ -348,72 +349,26 @@ def test_system_prompt_and_role_cannot_be_overridden_by_payload(monkeypatch):
     assert "image analysis" not in index_html.lower()
 
 
-def test_default_model_and_create_app_without_api_key(monkeypatch):
-    assert app_module.MODEL == "claude-opus-5-5"
-    assert app_module.ANTHROPIC_VERSION == "2026-10-21"
+def test_ollama_configuration_needs_no_api_key(monkeypatch):
+    assert app_module.OLLAMA_MODEL == "llama3.2"
     assert app_module.MAX_TOKENS == 1024
 
-    built_client = app_module._build_anthropic_client("test-only-key")
-    assert built_client.default_headers.get("anthropic-version") == "2026-10-21"
-
-    # Simulate unconfigured client & missing API key -> clean 503 instead of import crash
-    monkeypatch.setattr(app_module, "client", None)
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    unconfigured_app = app_module.create_app()
-    unconfigured_client = unconfigured_app.test_client()
-
-    res = unconfigured_client.post(
+    client = app_module.create_app().test_client()
+    res = client.post(
         "/api/chat",
-        json={"message": "hello", "session_id": "no-key"},
+        json={"message": "hello", "session_id": "local-model"},
     )
-    assert res.status_code == 503
-    assert res.get_json()["error"] == "service_unavailable"
+    assert res.status_code == 200
+    assert res.get_json() == {"reply": "hello"}
 
-    # Explicit client & custom model injection works via create_app
-    seen_models = []
-    injected_client = SimpleNamespace(
-        messages=SimpleNamespace(
-            create=lambda **kwargs: (seen_models.append(kwargs["model"]), fake_response())[1]
-        )
+
+def test_chat_stream_returns_one_reply_event_and_commits_history(monkeypatch):
+    monkeypatch.setattr(
+        llm_provider,
+        "ollama_chat_completion",
+        lambda **_kwargs: {"content": "Hey there!", "tool_calls": []},
     )
-    custom_app = app_module.create_app(
-        anthropic_client=injected_client,
-        model="claude-sonnet-4-6",
-    )
-    custom_res = custom_app.test_client().post(
-        "/api/chat",
-        json={"message": "hello", "session_id": "custom-model"},
-    )
-    assert custom_res.status_code == 200
-    assert seen_models == ["claude-sonnet-4-6"]
-
-
-def test_chat_stream_streams_deltas_and_commits_history():
-    class FakeStream:
-        def __init__(self, chunks, fail=False):
-            self._chunks = chunks
-            self._fail = fail
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, exc_type, exc, tb):
-            return False
-
-        @property
-        def text_stream(self):
-            for chunk in self._chunks:
-                yield chunk
-            if self._fail:
-                raise RuntimeError("stream interrupted")
-
-    fake_client = SimpleNamespace(
-        messages=SimpleNamespace(
-            stream=lambda **kwargs: FakeStream(["Hey ", "there!"])
-        )
-    )
-    stream_app = app_module.create_app(anthropic_client=fake_client)
-    test_client = stream_app.test_client()
+    test_client = app_module.create_app().test_client()
 
     res = test_client.post(
         "/api/chat/stream",
@@ -424,29 +379,26 @@ def test_chat_stream_streams_deltas_and_commits_history():
     assert res.headers.get("Cache-Control") == "no-store"
 
     body = res.get_data(as_text=True)
-    assert '{"type": "delta", "text": "Hey "}' in body
-    assert '{"type": "delta", "text": "there!"}' in body
+    assert '{"type": "delta", "text": "Hey there!"}' in body
     assert '{"type": "done", "reply": "Hey there!"}' in body
     assert app_module.histories["stream-ok"] == [
         {"role": "user", "content": "hi"},
         {"role": "assistant", "content": "Hey there!"},
     ]
 
-    # Mid-stream failure must not commit partial turn or leak exception name
-    failing_client = SimpleNamespace(
-        messages=SimpleNamespace(
-            stream=lambda **kwargs: FakeStream(["Partial "], fail=True)
-        )
+    # Provider failures return a safe error response and do not commit a turn.
+    monkeypatch.setattr(
+        llm_provider,
+        "ollama_chat_completion",
+        lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("internal detail")),
     )
-    failing_app = app_module.create_app(anthropic_client=failing_client)
-    fail_res = failing_app.test_client().post(
+    fail_res = test_client.post(
         "/api/chat/stream",
         json={"message": "oops", "session_id": "stream-fail"},
     )
-    fail_body = fail_res.get_data(as_text=True)
-    assert '"type": "error"' in fail_body
-    assert '"error": "upstream_error"' in fail_body
-    assert "RuntimeError" not in fail_body
+    assert fail_res.status_code == 500
+    assert fail_res.get_json()["error"] == "upstream_error"
+    assert "internal detail" not in fail_res.get_data(as_text=True)
     assert app_module.histories["stream-fail"] == []
 
 
@@ -479,7 +431,7 @@ def test_index_has_accessible_controls():
     assert 'rel="icon"' in html
 
 
-def test_messages_persist_across_app_restart(tmp_path):
+def test_messages_persist_across_app_restart(tmp_path, monkeypatch):
     db_file = str(tmp_path / "keerthi.db")
     calls = []
 
@@ -487,9 +439,9 @@ def test_messages_persist_across_app_restart(tmp_path):
         calls.append(list(kwargs["messages"]))
         return fake_response()
 
-    fake_client = SimpleNamespace(messages=SimpleNamespace(create=fake_create))
+    monkeypatch.setattr(llm_provider, "ollama_chat_completion", fake_create)
 
-    first_app = app_module.create_app(anthropic_client=fake_client, db_path=db_file)
+    first_app = app_module.create_app(db_path=db_file)
     res1 = first_app.test_client().post(
         "/api/chat",
         json={"message": "remember me", "session_id": "persist-1"},
@@ -498,7 +450,7 @@ def test_messages_persist_across_app_restart(tmp_path):
     first_app.config["DB_STORE"].close()
 
     # Recreate app from same SQLite DB file (fresh empty in-memory SessionStore)
-    second_app = app_module.create_app(anthropic_client=fake_client, db_path=db_file)
+    second_app = app_module.create_app(db_path=db_file)
     second_client = second_app.test_client()
 
     history_res = second_client.get("/api/messages?session_id=persist-1")
@@ -665,39 +617,35 @@ def test_email_confirmation_token_flow_and_security(tmp_path, monkeypatch):
     sender_app.config["DB_STORE"].close()
 
 
-def test_chat_prepare_email_draft_tool_requires_confirmation(tmp_path):
+def test_chat_prepare_email_draft_tool_requires_confirmation(tmp_path, monkeypatch):
     sent_messages = []
     api_calls = []
 
     def fake_create(**kwargs):
         api_calls.append(kwargs)
         if len(api_calls) == 1:
-            return SimpleNamespace(
-                content=[
-                    SimpleNamespace(
-                        type="tool_use",
-                        id="toolu_1",
-                        name="prepare_email_draft",
-                        input={
-                            "to": "prof@example.com",
-                            "subject": "Project update",
-                            "body": "Submitted the report.",
-                        },
-                    )
-                ]
-            )
-        return SimpleNamespace(
-            content=[
-                SimpleNamespace(
-                    type="text",
-                    text="I prepared your email draft—confirm below to send it.",
-                )
-            ]
-        )
+            return {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "function": {
+                            "name": "prepare_email_draft",
+                            "arguments": {
+                                "to": "prof@example.com",
+                                "subject": "Project update",
+                                "body": "Submitted the report.",
+                            },
+                        }
+                    }
+                ],
+            }
+        return {
+            "content": "I prepared your email draft—confirm below to send it.",
+            "tool_calls": [],
+        }
 
-    fake_client = SimpleNamespace(messages=SimpleNamespace(create=fake_create))
+    monkeypatch.setattr(llm_provider, "ollama_chat_completion", fake_create)
     tool_app = app_module.create_app(
-        anthropic_client=fake_client,
         db_path=str(tmp_path / "email_tool.db"),
         email_sender=lambda to, subj, body: sent_messages.append((to, subj, body)),
     )
@@ -716,9 +664,9 @@ def test_chat_prepare_email_draft_tool_requires_confirmation(tmp_path):
     assert data["email_draft"]["recipient"] == "prof@example.com"
     confirm_token = data["email_draft"]["confirm_token"]
 
-    # Crucial security check: email was NOT sent automatically, and Claude never saw confirm_token
+    # Email is never sent automatically, and the model never receives its confirm token.
     assert sent_messages == []
-    tool_result_msg = api_calls[1]["messages"][-1]["content"][0]["content"]
+    tool_result_msg = api_calls[1]["messages"][-1]["content"]
     assert confirm_token not in tool_result_msg
 
     # Explicit user confirmation sends it
@@ -759,52 +707,32 @@ def test_api_error_handlers_return_sanitized_json(tmp_path, monkeypatch):
     err_app.config["DB_STORE"].close()
 
 
-def test_chat_stream_prepare_email_draft_tool_and_followup_spacing(tmp_path):
-    class FakeToolStream:
-        def __init__(self, chunks, final_message=None):
-            self._chunks = chunks
-            self._final_message = final_message
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, exc_type, exc, tb):
-            return False
-
-        @property
-        def text_stream(self):
-            yield from self._chunks
-
-        def get_final_message(self):
-            return self._final_message
-
+def test_chat_stream_prepare_email_draft_tool(tmp_path, monkeypatch):
     stream_calls = []
     sent_messages = []
 
-    def fake_stream(**kwargs):
+    def fake_completion(**kwargs):
         stream_calls.append(kwargs)
         if len(stream_calls) == 1:
-            final_msg = SimpleNamespace(
-                content=[
-                    SimpleNamespace(type="text", text="Sure."),
-                    SimpleNamespace(
-                        type="tool_use",
-                        id="toolu_stream_1",
-                        name="prepare_email_draft",
-                        input={
-                            "to": "team@example.com",
-                            "subject": "Standup",
-                            "body": "Running 5 min late.",
-                        },
-                    ),
-                ]
-            )
-            return FakeToolStream(["Sure."], final_message=final_msg)
-        return FakeToolStream(["Draft ready."])
+            return {
+                "content": "Sure.",
+                "tool_calls": [
+                    {
+                        "function": {
+                            "name": "prepare_email_draft",
+                            "arguments": {
+                                "to": "team@example.com",
+                                "subject": "Standup",
+                                "body": "Running 5 min late.",
+                            },
+                        }
+                    }
+                ],
+            }
+        return {"content": "Draft ready.", "tool_calls": []}
 
-    fake_client = SimpleNamespace(messages=SimpleNamespace(stream=fake_stream))
+    monkeypatch.setattr(llm_provider, "ollama_chat_completion", fake_completion)
     stream_app = app_module.create_app(
-        anthropic_client=fake_client,
         db_path=str(tmp_path / "stream_tool.db"),
         email_sender=lambda to, subj, body: sent_messages.append((to, subj, body)),
     )
@@ -819,8 +747,8 @@ def test_chat_stream_prepare_email_draft_tool_and_followup_spacing(tmp_path):
     assert '"type": "done", "reply": "Sure. Draft ready."' in body
     assert sent_messages == []
 
-    # Verify confirm_token was never sent to Claude in the follow-up tool_result
-    followup_tool_content = stream_calls[1]["messages"][-1]["content"][0]["content"]
+    # Verify confirm_token was never sent to Ollama in the follow-up tool result.
+    followup_tool_content = stream_calls[1]["messages"][-1]["content"]
     assert "confirm_token" not in followup_tool_content
     stream_app.config["DB_STORE"].close()
 
@@ -987,8 +915,8 @@ def test_concurrent_commit_turn_matches_sqlite_order(tmp_path):
 
 def test_read_rate_limit_enforced_independently_of_write_limit(monkeypatch):
     monkeypatch.setattr(
-        app_module.client.messages,
-        "create",
+        llm_provider,
+        "ollama_chat_completion",
         lambda **kwargs: fake_response(),
     )
     monkeypatch.setattr(app_module, "READ_RATE_LIMIT_MAX_REQUESTS", 3)
@@ -1062,42 +990,30 @@ def test_proxy_fix_opt_in_respects_x_forwarded_for_only_when_enabled(monkeypatch
     )
 
 
-def test_chat_single_draft_per_turn_enforced_and_create_timer_tool(tmp_path):
+def test_chat_single_draft_per_turn_enforced_and_create_timer_tool(tmp_path, monkeypatch):
     calls = []
 
     def fake_create(**kwargs):
         calls.append(kwargs)
         if len(calls) == 1:
-            return SimpleNamespace(
-                content=[
-                    SimpleNamespace(
-                        type="tool_use",
-                        id="d1",
-                        name="prepare_email_draft",
-                        input={"to": "first@example.com", "subject": "One", "body": "Body 1"},
-                    ),
-                    SimpleNamespace(
-                        type="tool_use",
-                        id="d2",
-                        name="prepare_email_draft",
-                        input={"to": "second@example.com", "subject": "Two", "body": "Body 2"},
-                    ),
-                    SimpleNamespace(
-                        type="tool_use",
-                        id="t1",
-                        name="create_timer",
-                        input={"label": "Stretch", "delay_seconds": 300},
-                    ),
-                ]
-            )
-        return SimpleNamespace(
-            content=[SimpleNamespace(type="text", text="Drafted first email and set timer.")]
-        )
+            return {
+                "content": "",
+                "tool_calls": [
+                    {"function": {"name": "prepare_email_draft", "arguments": {
+                        "to": "first@example.com", "subject": "One", "body": "Body 1"
+                    }}},
+                    {"function": {"name": "prepare_email_draft", "arguments": {
+                        "to": "second@example.com", "subject": "Two", "body": "Body 2"
+                    }}},
+                    {"function": {"name": "create_timer", "arguments": {
+                        "label": "Stretch", "delay_seconds": 300
+                    }}},
+                ],
+            }
+        return {"content": "Drafted first email and set timer.", "tool_calls": []}
 
-    tool_app = app_module.create_app(
-        anthropic_client=SimpleNamespace(messages=SimpleNamespace(create=fake_create)),
-        db_path=str(tmp_path / "tools.db"),
-    )
+    monkeypatch.setattr(llm_provider, "ollama_chat_completion", fake_create)
+    tool_app = app_module.create_app(db_path=str(tmp_path / "tools.db"))
     client = tool_app.test_client()
 
     res = client.post(
@@ -1114,7 +1030,7 @@ def test_chat_single_draft_per_turn_enforced_and_create_timer_tool(tmp_path):
     drafts = client.get("/api/emails/drafts?session_id=multi-tool").get_json()["drafts"]
     assert len(drafts) == 1
     tool_results = calls[1]["messages"][-1]["content"]
-    assert tool_results[1]["is_error"] is True
+    assert '"status": "error"' in tool_results[1]["content"]
     assert "only one email draft per turn" in tool_results[1]["content"]
 
     timers = client.get("/api/timers?session_id=multi-tool").get_json()["timers"]
@@ -1122,17 +1038,15 @@ def test_chat_single_draft_per_turn_enforced_and_create_timer_tool(tmp_path):
     tool_app.config["DB_STORE"].close()
 
 
-def test_delete_messages_clears_cache_and_sqlite_scoped_to_session(tmp_path):
+def test_delete_messages_clears_cache_and_sqlite_scoped_to_session(tmp_path, monkeypatch):
     calls = []
 
     def fake_create(**kwargs):
         calls.append(list(kwargs["messages"]))
         return fake_response()
 
-    del_app = app_module.create_app(
-        anthropic_client=SimpleNamespace(messages=SimpleNamespace(create=fake_create)),
-        db_path=str(tmp_path / "delete_msgs.db"),
-    )
+    monkeypatch.setattr(llm_provider, "ollama_chat_completion", fake_create)
+    del_app = app_module.create_app(db_path=str(tmp_path / "delete_msgs.db"))
     client = del_app.test_client()
 
     assert client.post("/api/chat", json={"message": "hello A", "session_id": "sess-a"}).status_code == 200
@@ -1219,76 +1133,33 @@ def test_wsgi_entrypoint_exposes_app():
         wsgi.watcher.stop()
 
 
-def test_anthropic_error_classification_on_chat_and_stream(monkeypatch):
-    req = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
-    auth_resp = httpx2.Response(401, request=req)
-    rate_resp = httpx2.Response(429, request=req)
-    bad_req_resp = httpx2.Response(400, request=req)
-
-    cases = [
-        (anthropic.APITimeoutError(request=req), 504, "upstream_timeout"),
-        (
-            anthropic.RateLimitError("rate limited", response=rate_resp, body=None),
-            429,
-            "upstream_rate_limit",
-        ),
-        (
-            anthropic.AuthenticationError("invalid api key sk-secret", response=auth_resp, body=None),
-            502,
-            "upstream_auth_error",
-        ),
-        (
-            anthropic.BadRequestError("invalid model", response=bad_req_resp, body=None),
-            502,
-            "upstream_bad_request",
-        ),
-    ]
-
+def test_ollama_provider_errors_are_friendly_on_chat_and_stream(monkeypatch):
     client = app_module.app.test_client()
-    for exc, expected_status, expected_error in cases:
-        monkeypatch.setattr(
-            app_module.client.messages,
-            "create",
-            lambda *_a, _e=exc, **_kw: (_ for _ in ()).throw(_e),
-        )
-        res = client.post(
-            "/api/chat",
-            json={"message": "hi", "session_id": "err-class"},
-        )
-        assert res.status_code == expected_status
-        body = res.get_json()
-        assert body["error"] == expected_error
-        assert "sk-secret" not in str(body)
-
-    # Also verify streaming path emits classified error event without leaking raw exception
-    class ErrorStream:
-        def __enter__(self):
-            raise anthropic.AuthenticationError("bad sk-secret", response=auth_resp, body=None)
-
-        def __exit__(self, *_args):
-            return False
-
     monkeypatch.setattr(
-        app_module.client.messages,
-        "stream",
-        lambda **_kw: ErrorStream(),
+        llm_provider,
+        "ollama_chat_completion",
+        lambda **_kwargs: (_ for _ in ()).throw(
+            llm_provider.ProviderError("Ollama isn't running. Start it and try again.")
+        ),
     )
+
+    res = client.post("/api/chat", json={"message": "hi", "session_id": "err-class"})
+    assert res.status_code == 503
+    assert res.get_json() == {
+        "reply": "Ollama isn't running. Start it and try again.",
+        "error": "ollama_unavailable",
+    }
+
     stream_res = client.post(
         "/api/chat/stream",
         json={"message": "hi", "session_id": "err-class-stream"},
     )
-    stream_body = stream_res.get_data(as_text=True)
-    assert '"error": "upstream_auth_error"' in stream_body
-    assert "sk-secret" not in stream_body
+    assert stream_res.status_code == 503
+    assert stream_res.get_json()["error"] == "ollama_unavailable"
 
 
 def test_session_summaries_returns_only_requested_valid_sessions(tmp_path):
-    sess_app = app_module.create_app(
-        anthropic_client=SimpleNamespace(
-            messages=SimpleNamespace(create=lambda **_kw: fake_response())
-        ),
-        db_path=str(tmp_path / "summaries.db"),
-    )
+    sess_app = app_module.create_app(db_path=str(tmp_path / "summaries.db"))
     client = sess_app.test_client()
 
     assert client.post("/api/chat", json={"message": "First topic", "session_id": "s-one"}).status_code == 200
